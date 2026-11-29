@@ -1386,6 +1386,30 @@ namespace VDF.Core {
 		return true;
 	}
 
+	// Mirrored compare snapshots for the group-membership checks, built once per entry and
+		// compare run (see IsDuplicateForGrouping), and released when the compare ends.
+		readonly ConcurrentDictionary<FileEntry, (byte[]?[] Gray, ulong[]? PHashes)> groupingFlips =
+			new(ReferenceEqualityComparer.Instance);
+
+		/// <summary>
+		/// The pair verdict the group-membership checks use: a duplicate in the normal orientation
+		/// or, with "compare horizontally flipped" on, with <paramref name="a"/> mirrored, the same
+		/// two orientations the pair search tries. Checking the normal orientation only kept a
+		/// mirrored copy out of a group whose representative is the original, and the daisy-chain
+		/// validation then split the original away from its mirrored copies.
+		/// </summary>
+		internal bool IsDuplicateForGrouping(FileEntry a, FileEntry b) {
+			if (CheckIfDuplicate(a, null, null, b, out _))
+				return true;
+			if (!Settings.CompareHorizontallyFlipped || a.compareGray == null)
+				return false;
+			var flipped = groupingFlips.GetOrAdd(a, e => {
+				byte[]?[] gray = CreateFlippedGrayBytes(e);
+				return (gray, Settings.UsePHashing || Settings.CombineGrayscaleAndPHash ? ComputePHashesFromGray(gray) : null);
+			});
+			return CheckIfDuplicate(a, flipped.Gray, flipped.PHashes, b, out _);
+		}
+
 	static byte[]?[] CreateFlippedGrayBytes(FileEntry entry) {
 			byte[]?[] source = entry.compareGray!;
 			var flipped = new byte[]?[source.Length];
@@ -1742,6 +1766,7 @@ namespace VDF.Core {
 		}
 
 		internal void ScanForDuplicates() {
+			groupingFlips.Clear();
 			Dictionary<string, DuplicateItem>? duplicateDict = new();
 			// Maps GroupId -> representative FileEntry for that group.
 			// Used to prevent merging groups whose representatives aren't similar.
@@ -1853,7 +1878,7 @@ namespace VDF.Core {
 							// pair pulls two unrelated groups together.
 							if (groupRepresentatives.TryGetValue(existingBase.GroupId, out var repBase) &&
 								groupRepresentatives.TryGetValue(existingComp.GroupId, out var repComp) &&
-								!CheckIfDuplicate(repBase, null, null, repComp, out _)) {
+								!IsDuplicateForGrouping(repBase, repComp)) {
 								mergesBlocked++;
 								return; // Representatives aren't similar — don't merge.
 							}
@@ -1871,7 +1896,7 @@ namespace VDF.Core {
 					else if (foundBase) {
 						// New item joining an existing group — verify it matches the representative.
 						if (groupRepresentatives.TryGetValue(existingBase!.GroupId, out var rep) &&
-							!CheckIfDuplicate(rep, null, null, compItem, out _)) {
+							!IsDuplicateForGrouping(rep, compItem)) {
 							mergesBlocked++;
 							return;
 						}
@@ -1882,7 +1907,7 @@ namespace VDF.Core {
 					else if (foundComp) {
 						// New item joining an existing group — verify it matches the representative.
 						if (groupRepresentatives.TryGetValue(existingComp!.GroupId, out var rep) &&
-							!CheckIfDuplicate(rep, null, null, entry, out _)) {
+							!IsDuplicateForGrouping(rep, entry)) {
 							mergesBlocked++;
 							return;
 						}
@@ -2110,6 +2135,7 @@ namespace VDF.Core {
 				Logger.Instance.Warn($"pHash comparison: {missingPHashFiles.Count} file(s) had missing pHash data and were skipped in pHash comparisons. Delete the database (or rescan with 'Always retry failed sampling') to recompute.");
 			Duplicates = new HashSet<DuplicateItem>(duplicateDict.Values);
 			SplitDaisyChainGroups();
+			groupingFlips.Clear();
 
 			// #842 combined mode: report what each algorithm contributed. The counts are
 			// per flagged item (one item of each newly-found pair carries the flags).
@@ -2759,7 +2785,7 @@ namespace VDF.Core {
 
 					var result = DaisyChainSplitter.Split(
 						n,
-						(i, j) => CheckIfDuplicate(entries[i], null, null, entries[j], out _),
+						(i, j) => IsDuplicateForGrouping(entries[i], entries[j]),
 						parallelism,
 						daisyChainMatrixBudgetBytes,
 						cancellationToken,
