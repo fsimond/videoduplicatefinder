@@ -61,11 +61,15 @@ namespace VDF.Core.FFTools {
 			return want;
 		}
 
+		/// <summary>
+		/// Fallback tag per major, used when the published asset list cannot be read.
+		/// BtbN/yt-dlp builds publish only the latest minor per major, so any hardcoded minor
+		/// eventually 404s: n8.0 was retired when 8.1 landed, n9.0 when 9.1 landed. The
+		/// download therefore resolves the tag from the release's checksums.sha256 first
+		/// (<see cref="ResolvePublishedVersionTag"/>); this table is only the fallback.
+		/// </summary>
 		internal static string VersionTagForMajor(int ffMajor) => ffMajor switch {
-			// BtbN/yt-dlp builds publish only the latest minor per major; the n8.0 tag
-			// was retired when 8.1 landed, so a hardcoded "8.0" 404s on every fresh
-			// install. Keep this aligned with whatever minor BtbN currently ships.
-			9 => "9.0",
+			9 => "9.1",
 			8 => "8.1",
 			7 => "7.1",
 			6 => "6.1",
@@ -73,15 +77,48 @@ namespace VDF.Core.FFTools {
 			_ => "7.1"
 		};
 
-		static string GetVersionTag() => VersionTagForMajor(
-			MapToFfmpegMajor(ffmpeg.LIBAVCODEC_VERSION_MAJOR, ffmpeg.LIBAVFORMAT_VERSION_MAJOR, ffmpeg.LIBAVUTIL_VERSION_MAJOR));
+		static int BindingMajor =>
+			MapToFfmpegMajor(ffmpeg.LIBAVCODEC_VERSION_MAJOR, ffmpeg.LIBAVFORMAT_VERSION_MAJOR, ffmpeg.LIBAVUTIL_VERSION_MAJOR);
+
+		static string GetVersionTag() => VersionTagForMajor(BindingMajor);
+
+		static DownloadOS? CurrentOS =>
+			RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? DownloadOS.Windows :
+			RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? DownloadOS.Linux :
+			RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? DownloadOS.OSX :
+			null;
+
+		/// <summary>
+		/// The newest published "major.minor" tag of the shared GPL build for
+		/// <paramref name="ffMajor"/> and one platform asset (<paramref name="rid"/>,
+		/// <paramref name="extension"/>), read from the asset names in a GNU sha256sum listing
+		/// (the release's checksums.sha256). Null when no matching asset is listed.
+		/// </summary>
+		internal static string? ResolvePublishedVersionTag(string checksumText, int ffMajor, string rid, string extension) {
+			if (ffMajor <= 0)
+				return null;
+			string prefix = $"ffmpeg-n{ffMajor}.";
+			int bestMinor = -1;
+			foreach (var line in checksumText.Split('\n', StringSplitOptions.RemoveEmptyEntries)) {
+				var parts = line.Split("  ", 2, StringSplitOptions.None);
+				if (parts.Length != 2)
+					continue;
+				// ffmpeg-n{major}.{minor}-latest-{rid}-gpl-shared-{major}.{minor}.{ext}
+				string name = parts[1].Trim();
+				if (!name.StartsWith(prefix, StringComparison.Ordinal))
+					continue;
+				int dash = name.IndexOf('-', prefix.Length);
+				if (dash < 0 || !int.TryParse(name.AsSpan(prefix.Length, dash - prefix.Length), out int minor) || minor < 0)
+					continue;
+				string tag = $"{ffMajor}.{minor}";
+				if (name == $"ffmpeg-n{tag}-latest-{rid}-gpl-shared-{tag}.{extension}" && minor > bestMinor)
+					bestMinor = minor;
+			}
+			return bestMinor < 0 ? null : $"{ffMajor}.{bestMinor}";
+		}
 
 		internal static List<FfmpegDownloadPlan> GetDownloadPlans() {
-			DownloadOS? os =
-				RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? DownloadOS.Windows :
-				RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? DownloadOS.Linux :
-				RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? DownloadOS.OSX :
-				null;
+			DownloadOS? os = CurrentOS;
 			if (os == null)
 				return new List<FfmpegDownloadPlan>();
 			return GetDownloadPlans(os.Value, RuntimeInformation.ProcessArchitecture, GetVersionTag());
@@ -94,6 +131,17 @@ namespace VDF.Core.FFTools {
 		/// no plan and the frontends point to Homebrew instead.
 		/// </summary>
 		internal static List<FfmpegDownloadPlan> GetDownloadPlans(DownloadOS os, Architecture arch, string versionTag) {
+			if (!TryGetPlatformAsset(os, arch, out string rid, out ArchiveKind kind, out string repo, out string display))
+				return new List<FfmpegDownloadPlan>();
+			string file = $"ffmpeg-n{versionTag}-latest-{rid}-gpl-shared-{versionTag}.{ArchiveExtension(kind)}";
+			return new List<FfmpegDownloadPlan> {
+				new(new Uri(repo + file), file, kind, $"{display} ({versionTag})")
+			};
+		}
+
+		static string ArchiveExtension(ArchiveKind kind) => kind == ArchiveKind.Zip ? "zip" : "tar.xz";
+
+		static bool TryGetPlatformAsset(DownloadOS os, Architecture arch, out string rid, out ArchiveKind kind, out string repo, out string display) {
 			(string Rid, ArchiveKind Kind, string Repo, string Display)? pick = os switch {
 				DownloadOS.Windows => arch switch {
 					Architecture.X64 => ("win64", ArchiveKind.Zip, BtbNRepo, "Windows x64"),
@@ -107,14 +155,44 @@ namespace VDF.Core.FFTools {
 				},
 				_ => null
 			};
-			if (pick == null)
-				return new List<FfmpegDownloadPlan>();
-			(string rid, ArchiveKind kind, string repo, string display) = pick.Value;
-			string ext = kind == ArchiveKind.Zip ? "zip" : "tar.xz";
-			string file = $"ffmpeg-n{versionTag}-latest-{rid}-gpl-shared-{versionTag}.{ext}";
-			return new List<FfmpegDownloadPlan> {
-				new(new Uri(repo + file), file, kind, $"{display} ({versionTag})")
-			};
+			if (pick == null) {
+				(rid, kind, repo, display) = (string.Empty, default, string.Empty, string.Empty);
+				return false;
+			}
+			(rid, kind, repo, display) = pick.Value;
+			return true;
+		}
+
+		/// <summary>
+		/// The plans to try, newest published build first: the tag resolved from the release's
+		/// checksums.sha256, then the built-in fallback tag when it differs. Reading the listing
+		/// is best-effort; without it only the fallback plan is tried, as before.
+		/// </summary>
+		static async Task<List<FfmpegDownloadPlan>> GetResolvedDownloadPlansAsync(HttpClient http, CancellationToken token) {
+			List<FfmpegDownloadPlan> fallback = GetDownloadPlans();
+			DownloadOS? os = CurrentOS;
+			if (fallback.Count == 0 || os == null ||
+				!TryGetPlatformAsset(os.Value, RuntimeInformation.ProcessArchitecture, out string rid, out ArchiveKind kind, out string repo, out _))
+				return fallback;
+			try {
+				using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+				cts.CancelAfter(TimeSpan.FromSeconds(30));
+				string listing = await http.GetStringAsync(new Uri(new Uri(repo), "checksums.sha256"), cts.Token);
+				string? tag = ResolvePublishedVersionTag(listing, BindingMajor, rid, ArchiveExtension(kind));
+				if (tag == null) {
+					Logger.Instance.Warn($"FFmpeg download: the release lists no FFmpeg {BindingMajor} build for {rid}, trying {fallback[0].ArchiveFileName}");
+					return fallback;
+				}
+				var plans = GetDownloadPlans(os.Value, RuntimeInformation.ProcessArchitecture, tag);
+				foreach (var plan in fallback)
+					if (!plans.Any(p => p.ArchiveFileName == plan.ArchiveFileName))
+						plans.Add(plan);
+				return plans;
+			}
+			catch (HttpRequestException) { }
+			catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+			Logger.Instance.Warn("FFmpeg download: could not read the release's asset list, trying the built-in version");
+			return fallback;
 		}
 
 		/// <summary>
@@ -126,11 +204,11 @@ namespace VDF.Core.FFTools {
 		/// mismatch) propagate — callers map those onto their own user messaging.
 		/// </summary>
 		internal static async Task<string> DownloadAndInstallAsync(IProgress<FfmpegDownloadProgress>? progress, CancellationToken token) {
-			List<FfmpegDownloadPlan> plans = GetDownloadPlans();
-			if (plans.Count == 0)
+			if (GetDownloadPlans().Count == 0)
 				throw new PlatformNotSupportedException("No FFmpeg download is available for this platform/architecture.");
 
 			using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+			List<FfmpegDownloadPlan> plans = await GetResolvedDownloadPlansAsync(http, token);
 			HttpRequestException? lastHttpError = null;
 			foreach (FfmpegDownloadPlan plan in plans) {
 				// Per-attempt temp dir: a fixed shared path let two VDF processes clobber
