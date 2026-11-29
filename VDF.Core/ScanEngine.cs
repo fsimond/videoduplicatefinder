@@ -2131,15 +2131,11 @@ namespace VDF.Core {
 			// Exclude silent/all-zero fingerprints: they Hamming-match any other silent track
 			// at 100% and produce meaningless partial-clip groups. Older scan databases written
 			// before this check may still contain all-zero fingerprints, so filter at read time.
-			var alreadyGrouped = BuildAlreadyGroupedPathSet();
-			var videos = DatabaseUtils.Database
+			var (videos, existingGroups) = SelectPartialCandidates(DatabaseUtils.Database
 				.Where(e => !e.invalid && !e.IsImage &&
 						!e.Flags.Has(EntryFlags.SilentAudioTrack) &&
 						e.AudioFingerprint != null && e.AudioFingerprint.Length >= 2 &&
-						!IsSilentFingerprint(e.AudioFingerprint) &&
-						!alreadyGrouped.Contains(e.Path))
-				.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
-				.ToList();
+						!IsSilentFingerprint(e.AudioFingerprint)));
 
 			if (videos.Count < 2) {
 				Logger.Instance.Info("Partial clip detection: fewer than 2 eligible videos, skipping.");
@@ -2153,6 +2149,8 @@ namespace VDF.Core {
 
 			(var matches, long pairsChecked) = CollectPartialMatchCandidates(videos,
 				pairPrefilter: (i, j) => {
+					if (existingGroups.ContainsKey(j))
+						return false; // grouped videos are sources only
 					if ((videos[j].mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds < 1.0)
 						return false;
 					// Fingerprint block sanity (each block ≈ 1 second)
@@ -2178,17 +2176,58 @@ namespace VDF.Core {
 					})
 				: AssignPartialClipGroups(matches);
 
-			EmitPartialClipAssignments(videos, assignments, DuplicateFlags.PartialClip,
+			EmitPartialClipAssignments(videos, assignments, existingGroups, DuplicateFlags.PartialClip,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
 					$"[Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)"));
 
 			Logger.Instance.Info($"Partial clip detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
 		}
 
-		/// <summary>Paths already covered by earlier passes' duplicate groups.</summary>
-		HashSet<string> BuildAlreadyGroupedPathSet() =>
-			new(Duplicates.Select(d => d.Path),
-				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+		/// <summary>
+		/// The candidate list of a partial pass, sorted by duration descending, plus the index of
+		/// every candidate an earlier pass already grouped, mapped to that group.
+		/// Grouped videos stay out as clips, but keep serving as sources: skipping them entirely
+		/// made a clip disappear as soon as a full copy of its source was added. A clip found
+		/// that way joins the existing group. With no folder rule one member per group (the
+		/// longest, path order on ties) is enough, since its full copies match the same clips;
+		/// the folder gate runs per pair, so with a folder rule every member stays a candidate.
+		/// </summary>
+		(List<FileEntry> Videos, Dictionary<int, Guid> ExistingGroups) SelectPartialCandidates(IEnumerable<FileEntry> usable) {
+			StringComparer pathComparer = CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+			var groupOf = new Dictionary<string, Guid>(pathComparer);
+			foreach (DuplicateItem d in Duplicates)
+				groupOf.TryAdd(d.Path, d.GroupId);
+
+			var candidates = new List<FileEntry>();
+			var membersByGroup = new Dictionary<Guid, List<FileEntry>>();
+			foreach (FileEntry e in usable) {
+				if (!groupOf.TryGetValue(e.Path, out Guid group))
+					candidates.Add(e);
+				else if (membersByGroup.TryGetValue(group, out var members))
+					members.Add(e);
+				else
+					membersByGroup[group] = new List<FileEntry> { e };
+			}
+
+			bool everyMember = Settings.FolderMatchMode != FolderMatchMode.None;
+			var sourceGroup = new Dictionary<FileEntry, Guid>(ReferenceEqualityComparer.Instance);
+			foreach (var (group, members) in membersByGroup) {
+				var ordered = members
+					.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
+					.ThenBy(e => e.Path, StringComparer.Ordinal);
+				foreach (FileEntry member in everyMember ? ordered : ordered.Take(1)) {
+					candidates.Add(member);
+					sourceGroup[member] = group;
+				}
+			}
+
+			var videos = candidates.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero).ToList();
+			var existingGroups = new Dictionary<int, Guid>();
+			for (int i = 0; i < videos.Count; i++)
+				if (sourceGroup.TryGetValue(videos[i], out Guid group))
+					existingGroups[i] = group;
+			return (videos, existingGroups);
+		}
 
 		/// <summary>
 		/// The candidate pair loop both partial passes (audio fingerprint and visual/AI)
@@ -2246,22 +2285,28 @@ namespace VDF.Core {
 		/// <summary>
 		/// Adds the verified clip→source assignments to <see cref="Duplicates"/>: one
 		/// shared group per source (added once, difference 0) plus each clip flagged
-		/// with <paramref name="clipFlags"/> and its matched offset.
+		/// with <paramref name="clipFlags"/> and its matched offset. A source an earlier pass
+		/// already grouped (<paramref name="existingGroups"/>) is not added again; its clips
+		/// join that group.
 		/// </summary>
 		void EmitPartialClipAssignments(
 			List<FileEntry> videos,
 			List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)> assignments,
+			IReadOnlyDictionary<int, Guid> existingGroups,
 			DuplicateFlags clipFlags,
 			Action<FileEntry, FileEntry, float, int> logMatch) {
 			var addedSources = new HashSet<int>();
-			foreach (var (si, ci, sim, offsetSec, groupId) in assignments) {
+			foreach (var (si, ci, sim, offsetSec, assignedGroupId) in assignments) {
 				FileEntry source = videos[si];
 				FileEntry clip = videos[ci];
 
 				if (Settings.ExtendedFFToolsLogging)
 					logMatch(source, clip, sim, offsetSec);
 
-				if (addedSources.Add(si))
+				Guid groupId = assignedGroupId;
+				if (existingGroups.TryGetValue(si, out Guid existingGroup))
+					groupId = existingGroup;
+				else if (addedSources.Add(si))
 					Duplicates.Add(new DuplicateItem(source, 0f, groupId, DuplicateFlags.None));
 
 				Duplicates.Add(new DuplicateItem(clip, 1f - sim, groupId, clipFlags) {
