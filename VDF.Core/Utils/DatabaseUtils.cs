@@ -320,8 +320,15 @@ namespace VDF.Core.Utils {
 			Database.Clear();
 			SaveDatabase();
 		}
+		/// <summary>The database entry for <paramref name="path"/>, without touching the file (it may be gone).</summary>
+		internal static FileEntry? FindByPath(string path) =>
+			Database.TryGetValue(FileEntry.CreateLookupKey(path), out FileEntry? entry) ? entry : null;
+
 		internal static void BlacklistFileEntry(string filePath) {
-			if (!Database.TryGetValue(new FileEntry(filePath), out FileEntry? actualValue))
+			// Path-only lookup: blacklisting a result whose file was already deleted used to
+			// throw from FileEntry(string), which stats the file.
+			FileEntry? actualValue = FindByPath(filePath);
+			if (actualValue == null)
 				return;
 			actualValue.Flags.Set(EntryFlags.ManuallyExcluded);
 		}

@@ -40,11 +40,11 @@ public class FfmpegDownloaderTests {
 		int major = FfmpegDownloader.MapToFfmpegMajor(
 			FFmpeg.AutoGen.ffmpeg.LIBAVCODEC_VERSION_MAJOR, FFmpeg.AutoGen.ffmpeg.LIBAVFORMAT_VERSION_MAJOR, FFmpeg.AutoGen.ffmpeg.LIBAVUTIL_VERSION_MAJOR);
 		Assert.Equal(9, major);
-		Assert.Equal("9.0", FfmpegDownloader.VersionTagForMajor(major));
+		Assert.Equal("9.1", FfmpegDownloader.VersionTagForMajor(major));
 	}
 
 	[Theory]
-	[InlineData(9, "9.0")]
+	[InlineData(9, "9.1")]
 	[InlineData(8, "8.1")]
 	[InlineData(7, "7.1")]
 	[InlineData(6, "6.1")]
@@ -52,6 +52,35 @@ public class FfmpegDownloaderTests {
 	[InlineData(0, "7.1")] // unknown headers fall back to a tag that exists
 	public void VersionTagForMajor_MapsToPublishedBtbNTags(int major, string expected) =>
 		Assert.Equal(expected, FfmpegDownloader.VersionTagForMajor(major));
+
+	// Excerpt of the release's checksums.sha256 at the time n9.0 had been retired: the
+	// hardcoded "9.0" tag 404'd, the listing names what is actually published.
+	const string ChecksumListing =
+		"aa  ffmpeg-master-latest-win64-gpl-shared.zip\n" +
+		"bb  ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip\n" +
+		"cc  ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip\n" +
+		"dd  ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip\n" +
+		"ee  ffmpeg-n9.1-latest-winarm64-gpl-shared-9.1.zip\n" +
+		"ff  ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz\n" +
+		"11  ffmpeg-n9.2-latest-linux64-gpl-9.2.tar.xz\n" + // static build, not shared
+		"22  ffmpeg-n9.10-latest-linuxarm64-gpl-shared-9.10.tar.xz\n";
+
+	[Theory]
+	[InlineData(9, "win64", "zip", "9.1")]
+	[InlineData(9, "winarm64", "zip", "9.1")]
+	[InlineData(9, "linux64", "tar.xz", "9.1")] // the 9.2 entry is a static build
+	[InlineData(9, "linuxarm64", "tar.xz", "9.10")] // minors compare numerically
+	[InlineData(8, "win64", "zip", "8.1")]
+	[InlineData(7, "win64", "zip", null)] // major not published at all
+	[InlineData(0, "win64", "zip", null)] // unknown binding major
+	public void ResolvePublishedVersionTag_PicksNewestListedSharedBuild(int major, string rid, string ext, string? expected) =>
+		Assert.Equal(expected, FfmpegDownloader.ResolvePublishedVersionTag(ChecksumListing, major, rid, ext));
+
+	[Fact]
+	public void ResolvePublishedVersionTag_ToleratesCrlfAndGarbage() =>
+		Assert.Equal("9.1", FfmpegDownloader.ResolvePublishedVersionTag(
+			"garbage line\r\nzz  ffmpeg-nX.Y-latest-win64-gpl-shared-X.Y.zip\r\ncc  ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip\r\n",
+			9, "win64", "zip"));
 
 	static FfmpegDownloader.DownloadOS ParseOs(string os) => Enum.Parse<FfmpegDownloader.DownloadOS>(os);
 

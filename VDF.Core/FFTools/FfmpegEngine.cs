@@ -938,16 +938,30 @@ namespace VDF.Core.FFTools {
 			return (gray, rgb);
 		}
 
+		/// <summary>
+		/// Whether <see cref="GetGrayBytesFromVideo"/> would decode anything for this entry: a
+		/// gray frame or a wanted embedding frame is missing at one of the positions. False on
+		/// a fully cached entry, where the sampler returns without opening the file.
+		/// </summary>
+		internal static bool NeedsVideoSampling(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, AI.IEmbeddingFrameSink? embeddingSink) =>
+			CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds) > 0 ||
+			HasMissingEmbeddings(videoFile, positions, maxSamplingDurationSeconds, embeddingSink);
+
+		static bool HasMissingEmbeddings(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, AI.IEmbeddingFrameSink? embeddingSink) {
+			if (embeddingSink == null)
+				return false;
+			for (int i = 0; i < positions.Count; i++)
+				if (embeddingSink.WantsEmbedding(videoFile, videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds)))
+					return true;
+			return false;
+		}
+
 		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null, AI.IEmbeddingFrameSink? embeddingSink = null) {
 			// Count missing up front so the TooDark check below compares against samples
 			// we actually extracted this run, not the total positions (which may already
 			// be partially cached from a prior scan).
 			int missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
-			bool missingEmbeddings = false;
-			if (embeddingSink != null) {
-				for (int i = 0; i < positions.Count && !missingEmbeddings; i++)
-					missingEmbeddings = embeddingSink.WantsEmbedding(videoFile, videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds));
-			}
+			bool missingEmbeddings = HasMissingEmbeddings(videoFile, positions, maxSamplingDurationSeconds, embeddingSink);
 			if (missingPositions == 0 && !missingEmbeddings) {
 				for (int i = 0; i < positions.Count; i++)
 					onSampleComplete?.Invoke(i + 1);

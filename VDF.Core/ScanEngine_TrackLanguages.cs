@@ -64,7 +64,9 @@ namespace VDF.Core {
 
 		void BackfillTrackLanguages() =>
 			BackfillTrackLanguages(
-				path => DatabaseUtils.Database.TryGetValue(new FileEntry(path), out var entry) ? entry : null,
+				// Path-only key: results can include deleted/offline files ("include non-existing"),
+				// and new FileEntry(path) stats the file and throws for those.
+				DatabaseUtils.FindByPath,
 				path => FFProbeEngine.GetMediaInfo(path, Settings.ExtendedFFToolsLogging),
 				cancelationTokenSource.Token);
 

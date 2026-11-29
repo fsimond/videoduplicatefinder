@@ -47,6 +47,15 @@ namespace VDF.Core {
 			}
 		}
 
+		/// <summary>
+		/// A key for looking an entry up in the database by path, built without touching the
+		/// file system. <see cref="FileEntry(string)"/> reads the file's size and dates, so it
+		/// throws for a file that no longer exists — exactly the deleted/offline entries a
+		/// compare with "include non-existing files" keeps in the results. Equality and the
+		/// hash code only look at the path, so the key matches the stored entry.
+		/// </summary>
+		internal static FileEntry CreateLookupKey(string path) => new() { _Path = System.IO.Path.GetFullPath(path) };
+
 		[MemoryPackInclude, MemoryPackOrder(0)]
 		internal string _Path;
 		[MemoryPackIgnore]
