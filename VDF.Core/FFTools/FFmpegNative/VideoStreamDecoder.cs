@@ -28,8 +28,18 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		readonly AVIOInterruptCB_callback _interruptCbDelegate;
 		readonly long _timeoutTicks;
 		long _deadlineTicks;
+		readonly bool _analysisDecode;
 
-		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000) {
+		/// <param name="analysisDecode">
+		/// True when the frames only feed the tiny comparison outputs (32x32 gray, 224x224 AI
+		/// input), never a picture shown to the user. The decoder then skips work that cannot
+		/// survive that downscale: the in-loop deblocking filter, the "fast" decoder shortcuts,
+		/// and non-reference frames while it decodes forward from the seek keyframe to the
+		/// target (the returned frame is then the first reference frame at or after the
+		/// target, at most a few frames later). Display thumbnails keep the full decode.
+		/// </param>
+		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000, bool analysisDecode = false) {
+			_analysisDecode = analysisDecode;
 			_pFormatContext = ffmpeg.avformat_alloc_context();
 			if (_pFormatContext == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVFormatContext.");
@@ -69,6 +79,10 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
 				_pCodecContext->hw_device_ctx = HardwareDeviceCache.GetReference(HWDeviceType);
 			ffmpeg.avcodec_parameters_to_context(_pCodecContext, _pFormatContext->streams[_streamIndex]->codecpar).ThrowExceptionIfError();
+			if (analysisDecode) {
+				_pCodecContext->skip_loop_filter = AVDiscard.AVDISCARD_ALL;
+				_pCodecContext->flags2 |= ffmpeg.AV_CODEC_FLAG2_FAST;
+			}
 			ffmpeg.avcodec_open2(_pCodecContext, codec, null).ThrowExceptionIfError();
 
 			CodecName = ffmpeg.avcodec_get_name(codec->id);
@@ -169,6 +183,17 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		public bool TryDecodeFrame(out AVFrame frame, TimeSpan position) {
+			if (!_analysisDecode)
+				return TryDecodeFrameCore(out frame, position, skipNonReference: false);
+			// Rolling forward with non-reference frames skipped can run out of frames when the
+			// target sits among trailing non-reference frames at the very end of the stream;
+			// retry that position with the full decode before reporting a failure.
+			if (TryDecodeFrameCore(out frame, position, skipNonReference: true))
+				return true;
+			return TryDecodeFrameCore(out frame, position, skipNonReference: false);
+		}
+
+		bool TryDecodeFrameCore(out AVFrame frame, TimeSpan position, bool skipNonReference) {
 			// Fresh timeout budget per position — see the constructor note.
 			_deadlineTicks = Stopwatch.GetTimestamp() + _timeoutTicks;
 			ffmpeg.av_frame_unref(_pFrame);
@@ -189,6 +214,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 				ffmpeg.avcodec_flush_buffers(_pCodecContext);
 			}
+			// Only after a real seek: position 0 (and still images) decode the first frame anyway.
+			_pCodecContext->skip_frame = skipNonReference && targetPts > 0 ? AVDiscard.AVDISCARD_NONREF : AVDiscard.AVDISCARD_DEFAULT;
 
 			// Decode forward from keyframe until we reach the target PTS.
 			// Cap iterations to prevent infinite loops on corrupt files.

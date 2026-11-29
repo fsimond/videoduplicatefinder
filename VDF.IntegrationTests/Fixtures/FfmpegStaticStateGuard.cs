@@ -25,16 +25,19 @@ sealed class FfmpegStaticStateGuard : IDisposable {
 	readonly bool _useNativeBinding;
 	readonly FFHardwareAccelerationMode _hwMode;
 	readonly string _customArgs;
+	readonly bool _fastAnalysisDecode;
 
 	public FfmpegStaticStateGuard() {
 		_useNativeBinding = FfmpegEngine.UseNativeBinding;
 		_hwMode = FfmpegEngine.HardwareAccelerationMode;
 		_customArgs = FfmpegEngine.CustomFFArguments;
+		_fastAnalysisDecode = FfmpegEngine.FastAnalysisDecode;
 	}
 
 	public void Dispose() {
 		FfmpegEngine.UseNativeBinding = _useNativeBinding;
 		FfmpegEngine.HardwareAccelerationMode = _hwMode;
 		FfmpegEngine.CustomFFArguments = _customArgs;
+		FfmpegEngine.FastAnalysisDecode = _fastAnalysisDecode;
 	}
 }

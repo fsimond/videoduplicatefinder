@@ -484,6 +484,7 @@ namespace VDF.Core {
 			FfmpegEngine.HardwareAccelerationMode = Settings.HardwareAccelerationMode;
 			FfmpegEngine.CustomFFArguments = Settings.CustomFFArguments;
 			FfmpegEngine.UseNativeBinding = Settings.UseNativeFfmpegBinding;
+			FfmpegEngine.FastAnalysisDecode = Settings.FastAnalysisDecode;
 			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 			DatabaseUtils.InvalidateDatabaseFolder();
 			ScanCrashJournal.Initialize(DatabaseUtils.GetDatabaseFolderPath());
@@ -563,6 +564,8 @@ namespace VDF.Core {
 			// union pass only reads cached embeddings at compare time and needs nothing.
 			if (Settings.EnableAiPartialDetection)
 				AI.AiComponents.EnsureReady();
+			// The partial-clip visual gate decodes frames during compare-only runs too.
+			FfmpegEngine.FastAnalysisDecode = Settings.FastAnalysisDecode;
 			if (positionList.Count == 0) {
 				// Fresh process running compare-only (CLI 'compare' on an existing database):
 				// the list is built during PrepareSearch, which never ran here (issue #790).

@@ -111,6 +111,10 @@ namespace VDF.CLI.Commands {
 			Description = "Use native FFmpeg bindings instead of the CLI wrapper."
 		};
 
+		internal static readonly Option<bool> FullDecode = new("--full-decode") {
+			Description = "Decode sampled frames completely (with deblocking and every frame up to the sample position) instead of the faster analysis decode. Use to reproduce samples of older versions exactly."
+		};
+
 		internal static readonly Option<FFHardwareAccelerationMode> HardwareAccel = new("--hardware-accel") {
 			Description = "FFmpeg hardware acceleration mode (none, auto, cuda, vaapi, etc.). Default: none.",
 			DefaultValueFactory = _ => FFHardwareAccelerationMode.none
@@ -225,6 +229,7 @@ namespace VDF.CLI.Commands {
 			if (r.GetResult(PhashSampleRatio) != null)
 				s.PHashRequiredMatchingSampleRatio = (float)Math.Clamp(r.GetValue(PhashSampleRatio), 0.01d, 1d);
 			if (r.GetResult(NativeFfmpeg) != null) s.UseNativeFfmpegBinding = r.GetValue(NativeFfmpeg);
+			if (r.GetResult(FullDecode) != null) s.FastAnalysisDecode = !r.GetValue(FullDecode);
 			if (r.GetResult(HardwareAccel) != null) s.HardwareAccelerationMode = r.GetValue(HardwareAccel);
 
 			var db = r.GetValue(Database);
@@ -264,6 +269,7 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(CombinedMatching);
 			cmd.Options.Add(PhashSampleRatio);
 			cmd.Options.Add(NativeFfmpeg);
+			cmd.Options.Add(FullDecode);
 			cmd.Options.Add(HardwareAccel);
 			cmd.Options.Add(CustomFfArgs);
 			cmd.Options.Add(EnablePartialClipDetection);
@@ -294,6 +300,7 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(CombinedMatching);
 			cmd.Options.Add(PhashSampleRatio);
 			cmd.Options.Add(NativeFfmpeg);
+			cmd.Options.Add(FullDecode);
 			cmd.Options.Add(HardwareAccel);
 			cmd.Options.Add(CustomFfArgs);
 			cmd.Options.Add(CheckpointInterval);
