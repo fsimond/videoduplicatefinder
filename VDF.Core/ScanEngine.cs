@@ -1138,8 +1138,13 @@ namespace VDF.Core {
 						// legacy-sized cached frames so those positions get re-extracted (#881).
 						HealLegacyGrayBytes(entry);
 
+						// Crash breadcrumbs (#861) only around work that actually decodes: each
+						// Begin/End is a file write, and a warm rescan used to pay two per cached
+						// entry for samplers that returned without opening the file.
 						if (entry.IsImage) {
-							ScanCrashJournal.Begin(ScanCrashJournal.PhaseImage, entry.Path);
+							bool decodesImage = entry.grayBytes.Count == 0 || aiEmbeddingPipeline?.WantsEmbedding(entry, 0) == true;
+							if (decodesImage)
+								ScanCrashJournal.Begin(ScanCrashJournal.PhaseImage, entry.Path);
 							try {
 								if (entry.grayBytes.Count == 0) {
 									if (!GetGrayBytesFromImage(entry, Settings.UseExifCreationDate, Settings.ExtendedFFToolsLogging, aiEmbeddingPipeline))
@@ -1151,14 +1156,17 @@ namespace VDF.Core {
 								}
 							}
 							finally {
-								ScanCrashJournal.End();
+								if (decodesImage)
+									ScanCrashJournal.End();
 							}
 						}
 						else {
 							string entryPath = entry.Path;
 							int totalSamples = positionList.Count;
 							string samplingLabel = T("Scan.Stage.SamplingFrames");
-							ScanCrashJournal.Begin(ScanCrashJournal.PhaseSampling, entryPath);
+							bool decodesVideo = FfmpegEngine.NeedsVideoSampling(entry, positionList, Settings.MaxSamplingDurationSeconds, aiEmbeddingPipeline);
+							if (decodesVideo)
+								ScanCrashJournal.Begin(ScanCrashJournal.PhaseSampling, entryPath);
 							try {
 								if (!FfmpegEngine.GetGrayBytesFromVideo(entry, positionList, Settings.MaxSamplingDurationSeconds,
 										Settings.ExtendedFFToolsLogging,
@@ -1167,7 +1175,8 @@ namespace VDF.Core {
 									entry.invalid = true;
 							}
 							finally {
-								ScanCrashJournal.End();
+								if (decodesVideo)
+									ScanCrashJournal.End();
 							}
 						}
 
