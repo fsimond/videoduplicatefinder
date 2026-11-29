@@ -2498,28 +2498,54 @@ namespace VDF.Core {
 			int lenL = longer.Length;
 			int maxOffset = lenL - lenS;
 			int totalBitsCapacity = lenS * 32;
+			if (lenS == 0)
+				return (0f, 0);
 
-			float bestSim = 0f;
+			// The bit budget comes from the same float expression the result is reported in,
+			// so a pair the caller's "similarity >= threshold" check accepts is never cut off
+			// early. Deriving it as (int)((1 - minSim) * capacity) truncated 31.99 to 31 bits
+			// at 80% on a 160-bit fingerprint and rejected the exact-threshold match.
+			int thresholdBits = MaxDifferingBits(minSim, totalBitsCapacity);
+			int bestBits = int.MaxValue;
 			int bestOffset = 0;
 
 			for (int offset = 0; offset <= maxOffset; offset++) {
-				// The maximum number of differing bits we can tolerate and still
-				// beat the current best (or the caller's minimum threshold).
-				int maxAllowedBits = (int)((1f - Math.Max(bestSim, minSim)) * totalBitsCapacity);
+				// Only strictly fewer differing bits can beat the current best, which keeps
+				// the earliest offset on ties.
+				int maxAllowedBits = Math.Min(thresholdBits, bestBits - 1);
+				if (maxAllowedBits < 0)
+					break; // nothing left can qualify (or the best is already a perfect match)
 
 				int totalBits = HammingDistance(shorter, longer, offset, lenS, maxAllowedBits);
 
 				if (totalBits > maxAllowedBits)
 					continue; // early exit triggered inside HammingDistance
 
-				float sim = 1f - (float)totalBits / totalBitsCapacity;
-				if (sim > bestSim) {
-					bestSim = sim;
-					bestOffset = offset;
-				}
+				bestBits = totalBits;
+				bestOffset = offset;
 			}
 
-			return (bestSim, bestOffset);
+			return bestBits == int.MaxValue
+				? (0f, 0)
+				: (HammingSimilarity(bestBits, totalBitsCapacity), bestOffset);
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static float HammingSimilarity(int differingBits, int capacity) => 1f - (float)differingBits / capacity;
+
+		/// <summary>
+		/// The largest number of differing bits whose <see cref="HammingSimilarity"/> still meets
+		/// <paramref name="minSim"/>; -1 when not even an identical window does.
+		/// </summary>
+		internal static int MaxDifferingBits(float minSim, int capacity) {
+			if (minSim <= 0f)
+				return capacity;
+			int bits = Math.Clamp((int)((1d - minSim) * capacity), 0, capacity);
+			while (bits < capacity && HammingSimilarity(bits + 1, capacity) >= minSim)
+				bits++;
+			while (bits >= 0 && HammingSimilarity(bits, capacity) < minSim)
+				bits--;
+			return bits;
 		}
 
 		/// <summary>
