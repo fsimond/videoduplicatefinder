@@ -41,6 +41,11 @@ namespace VDF.Core.Utils {
 				? CoreUtils.CurrentFolder
 				: CoreUtils.GetDefaultStateFolder(), "log.txt"));
 		public static string LogFilePath => _logFilePath.Value;
+		/// <summary>
+		/// False in a decode worker process: its entries are forwarded to the main process,
+		/// which owns log.txt, instead of being appended from several processes.
+		/// </summary>
+		internal static bool FileOutputEnabled = true;
 
 		public void Info(string text) => Add(new LogEntry(DateTime.Now, LogSeverity.Info, text));
 		public void Warn(string text) => Add(new LogEntry(DateTime.Now, LogSeverity.Warning, text));
@@ -50,6 +55,8 @@ namespace VDF.Core.Utils {
 
 		void Add(LogEntry entry) {
 			LogEntryAdded?.Invoke(entry);
+			if (!FileOutputEnabled)
+				return;
 			lock (lockObject) {
 				// Best-effort: a reader holding log.txt (tail, editor, antivirus) must
 				// never turn a log call into an exception inside the scan engine.

@@ -57,6 +57,34 @@ namespace VDF.Core.FFTools {
 		/// in parallel: about 1.6x faster. A grab that comes back empty with these options is
 		/// retried without them (see the callers), like the native decoder does.
 		/// </summary>
+		/// <summary>
+		/// Decode worker processes that run the native FFmpeg work when native decoding is
+		/// isolated (see <see cref="Settings.IsolateNativeDecoding"/>); null otherwise. While set,
+		/// this process never decodes natively itself: <see cref="UseNativeBinding"/> is off and
+		/// every native step goes to a worker, with the FFmpeg process as fallback.
+		/// </summary>
+		internal static DecodeWorker.DecodeWorkerPool? DecodeWorkers;
+
+		/// <summary>
+		/// Applies the decode-related settings to the engine statics: hardware acceleration,
+		/// custom arguments, the fast analysis decode, and native decoding either in process or
+		/// isolated in decode workers. The one place scans, the pair diagnostic and the
+		/// frontends' thumbnail flows configure decoding.
+		/// </summary>
+		internal static void ApplyDecodeSettings(Settings settings) {
+			HardwareAccelerationMode = settings.HardwareAccelerationMode;
+			CustomFFArguments = settings.CustomFFArguments;
+			FastAnalysisDecode = settings.FastAnalysisDecode;
+			bool isolate = settings.UseNativeFfmpegBinding && settings.IsolateNativeDecoding && DecodeWorker.DecodeWorkerPool.IsSupported;
+			if (isolate) {
+				DecodeWorkers = DecodeWorker.DecodeWorkerPool.Shared;
+				DecodeWorkers.ResetAvailability();
+			}
+			else
+				DecodeWorkers = null;
+			UseNativeBinding = settings.UseNativeFfmpegBinding && !isolate;
+		}
+
 		internal static readonly string[] FastAnalysisDecodeArgs = {
 			"-skip_loop_filter:v", "all",
 			"-flags2:v", "fast",
@@ -523,6 +551,15 @@ namespace VDF.Core.FFTools {
 			int expectedBytes = isRgbFrame
 				? AI.OnnxEmbedder.InputSide * AI.OnnxEmbedder.InputSide * 3
 				: N * N;
+
+			// Isolated native decoding: a decode worker runs this very method (native first, the
+			// FFmpeg process as fallback). Only a dead or hung worker falls through to the FFmpeg
+			// process here.
+			if (DecodeWorkers is { } pool) {
+				byte[]? fromWorker = pool.GetThumbnail(settings, extendedLogging, out var outcome);
+				if (outcome == DecodeWorker.WorkerOutcome.Completed)
+					return fromWorker;
+			}
 
 			try {
 				if (ShouldUseNativeBinding) {
@@ -1006,6 +1043,55 @@ namespace VDF.Core.FFTools {
 		}
 
 		/// <summary>
+		/// The native batch sampler alone, without the process fallbacks: what a decode worker
+		/// runs for a probe-and-sample request. <paramref name="openDecoder"/> stays owned by the caller.
+		/// </summary>
+		internal static bool TrySampleNative(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds,
+			AI.IEmbeddingFrameSink? embeddingSink, VideoStreamDecoder? openDecoder, out FfmpegErrorCategory failureCategory) {
+			int tooDarkCounter = 0;
+			return TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter,
+				null, out failureCategory, embeddingSink, openDecoder);
+		}
+
+		/// <summary>
+		/// Adds the frames a decode worker returned to <paramref name="videoFile"/>: gray frames
+		/// with their pHash (counting dark ones), and embedding frames the sink still wants.
+		/// </summary>
+		static void ApplyWorkerSamples(FileEntry videoFile, DecodeWorker.WorkerSampleResult result, AI.IEmbeddingFrameSink? embeddingSink, ref int tooDarkCounter) {
+			foreach (var (key, gray) in result.Gray) {
+				if (gray == null || videoFile.grayBytes.ContainsKey(key))
+					continue;
+				if (!GrayBytesUtils.VerifyGrayScaleValues(gray))
+					tooDarkCounter++;
+				videoFile.grayBytes.Add(key, gray);
+				videoFile.PHashes[key] = pHash.PerceptualHash.ComputePHashFromGray32x32(gray);
+			}
+			foreach (var (key, rgb) in result.Rgb) {
+				if (embeddingSink?.WantsEmbedding(videoFile, key) == true)
+					embeddingSink.SubmitFrame(videoFile, key, rgb);
+			}
+			result.Rgb.Clear();
+		}
+
+		/// <summary>
+		/// Probe and sample a video the scan has no media info for in a decode worker, in one
+		/// open. Returns the result to hand to <see cref="GetGrayBytesFromVideo"/> as its
+		/// prefetched samples; <see cref="DecodeWorker.WorkerSampleResult.MediaInfo"/> is null
+		/// when the worker could not open the file (the caller then runs ffprobe).
+		/// <paramref name="crashed"/> reports a worker that died on this file.
+		/// </summary>
+		internal static DecodeWorker.WorkerSampleResult? ProbeAndSampleInWorker(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds,
+			AI.IEmbeddingFrameSink? embeddingSink, bool extendedLogging, out bool crashed) {
+			crashed = false;
+			if (DecodeWorkers is not { } pool)
+				return null;
+			var result = pool.ProbeAndSample(videoFile.Path, probe: true, 0, positions, maxSamplingDurationSeconds,
+				Array.Empty<double>(), wantRgb: embeddingSink != null, extendedLogging, out var outcome);
+			crashed = outcome == DecodeWorker.WorkerOutcome.Crashed;
+			return outcome == DecodeWorker.WorkerOutcome.Completed ? result : null;
+		}
+
+		/// <summary>
 		/// Native probe for a video the scan has no media info for yet: opens the decoder the
 		/// frame sampling needs anyway and reads the media info from its analysed container,
 		/// instead of starting an ffprobe process that opens and analyses the file a second
@@ -1038,7 +1124,8 @@ namespace VDF.Core.FFTools {
 		/// native batch reuses it instead of opening the file again. Ownership passes to this
 		/// method, which disposes it on every path.
 		/// </param>
-		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null, AI.IEmbeddingFrameSink? embeddingSink = null, VideoStreamDecoder? openDecoder = null) {
+		/// <param name="prefetched">Samples a decode worker already took while probing (<see cref="ProbeAndSampleInWorker"/>).</param>
+		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null, AI.IEmbeddingFrameSink? embeddingSink = null, VideoStreamDecoder? openDecoder = null, DecodeWorker.WorkerSampleResult? prefetched = null) {
 			using VideoStreamDecoder? ownedOpenDecoder = openDecoder;
 			// Count missing up front so the TooDark check below compares against samples
 			// we actually extracted this run, not the total positions (which may already
@@ -1052,6 +1139,53 @@ namespace VDF.Core.FFTools {
 			}
 
 			int tooDarkCounter = 0;
+
+			// Isolated native decoding: the same batch, run by a decode worker process.
+			if (DecodeWorkers is { } pool && prefetched?.Status != DecodeWorker.DecodeWorkerProtocol.SampleStatus.ProbeFailed) {
+				DecodeWorker.WorkerSampleResult? result = prefetched;
+				var outcome = DecodeWorker.WorkerOutcome.Completed;
+				if (result == null) {
+					var cachedKeys = new List<double>(positions.Count);
+					for (int i = 0; i < positions.Count; i++) {
+						double key = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
+						if (videoFile.grayBytes.ContainsKey(key))
+							cachedKeys.Add(key);
+					}
+					result = pool.ProbeAndSample(videoFile.Path, probe: false, videoFile.mediaInfo!.Duration.TotalSeconds, positions,
+						maxSamplingDurationSeconds, cachedKeys, wantRgb: missingEmbeddings, extendedLogging, out outcome);
+				}
+				if (outcome == DecodeWorker.WorkerOutcome.Crashed) {
+					// Same consequence as a crash-journal quarantine (#861): skipped from now on,
+					// recoverable via "Always retry failed sampling".
+					videoFile.Flags.Set(EntryFlags.ThumbnailError);
+					Logger.Instance.Warn($"'{videoFile.Path}' crashed the native decoder; the file is excluded from this and future scans (unless 'Always retry failed sampling' is enabled).");
+					return false;
+				}
+				if (outcome == DecodeWorker.WorkerOutcome.Completed && result != null) {
+					ApplyWorkerSamples(videoFile, result, embeddingSink, ref tooDarkCounter);
+					if (result.Status == DecodeWorker.DecodeWorkerProtocol.SampleStatus.Ok) {
+						for (int i = 0; i < positions.Count; i++)
+							onSampleComplete?.Invoke(i + 1);
+						if (missingPositions > 0 && tooDarkCounter == missingPositions) {
+							videoFile.Flags.Set(EntryFlags.TooDark);
+							Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
+							return false;
+						}
+						return true;
+					}
+					if (ShouldSkipProcessRetryForCorruptFile(result.FailureCategory, GetConfiguredHardwareDeviceType())) {
+						if (CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds) == 0)
+							return true;
+						videoFile.Flags.Set(EntryFlags.ThumbnailError);
+						Logger.Instance.Warn(
+							$"Skipping process-mode retry for '{videoFile.Path}': the decode failure above indicates a truncated or corrupt file, " +
+							"and the FFmpeg process would fail the same way, only slower. The file is excluded from this scan " +
+							"(and future scans, unless 'Always retry failed sampling' is enabled).");
+						return false;
+					}
+				}
+				// Timed out, no worker, or a failure the FFmpeg process may still get past.
+			}
 
 			// Native batch path: open file + decoder + sws context once, walk all positions.
 			// The for-loop fallback below recreates them per position, so on a 4-position scan
@@ -1393,6 +1527,10 @@ namespace VDF.Core.FFTools {
 			grayBytes = null;
 			width = 0;
 			height = 0;
+			if (DecodeWorkers is { } pool) {
+				// False (also for a dead worker) sends the caller to the FFmpeg process fallback.
+				return pool.TryGetImageInfoAndGrayBytes(path, extendedLogging, out grayBytes, out width, out height, out _);
+			}
 			if (!ShouldUseNativeBinding)
 				return false;
 			try {

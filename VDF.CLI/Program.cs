@@ -16,6 +16,13 @@
 
 using System.CommandLine;
 using VDF.CLI.Commands;
+using VDF.Core.FFTools.DecodeWorker;
+
+// Decode worker mode (native FFmpeg work isolated from the main process): must run before
+// anything else touches the console.
+if (DecodeWorkerHost.TryRun(args, out int workerExitCode))
+	return workerExitCode;
+DecodeWorkerPool.UseCurrentExecutable();
 
 var root = new RootCommand("vdf-cli — Video Duplicate Finder command-line interface");
 root.Subcommands.Add(ScanAndCompareCommand.Build());
