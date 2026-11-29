@@ -2444,9 +2444,10 @@ namespace VDF.Core {
 		/// <summary>
 		/// On-demand visual check for a partial-clip candidate. Decodes 1-3 frames from the
 		/// clip and the source at the matched audio offset and compares them. Returns true
-		/// when the average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>,
-		/// or when no frames could be sampled (in which case audio alone decides). Uses pHash
-		/// when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
+		/// when the average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>;
+		/// false when no frame pair could be decoded, since nothing confirmed the match. Uses
+		/// pHash when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
+		/// Files whose decoding is blocked never get here (see <see cref="RunPartialClipVisualGate"/>).
 		/// </summary>
 		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, int offsetSec, out float visualSim) {
 			visualSim = 0f;
@@ -2462,8 +2463,6 @@ namespace VDF.Core {
 
 			bool useP = Settings.UsePHashing;
 			double threshold = Settings.PartialClipVisualThreshold;
-			int comparisons = 0;
-			float simSum = 0f;
 
 			// Collect the usable sample times first so each file is decoded in a single
 			// batched session instead of one decoder open per frame.
@@ -2480,13 +2479,27 @@ namespace VDF.Core {
 			byte[]?[] clipFrames = FfmpegEngine.GetGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging);
 			ScanCrashJournal.End();
 
-			for (int i = 0; i < srcSampleTimes.Count; i++) {
+			return ScorePartialClipFrames(srcFrames, clipFrames, useP, threshold, out visualSim);
+		}
+
+		/// <summary>
+		/// Compares the frames the visual gate decoded, pair by pair, and passes when their average
+		/// similarity meets <paramref name="threshold"/>. Pairs with a missing frame are skipped.
+		/// When no pair could be compared at all, the match is not confirmed: this used to return
+		/// true ("audio alone decides"), so a pair whose frames all failed to decode was reported
+		/// as visually confirmed. Same rule as an audio match with no video to compare (#908).
+		/// </summary>
+		internal static bool ScorePartialClipFrames(byte[]?[] srcFrames, byte[]?[] clipFrames, bool usePHash, double threshold, out float visualSim) {
+			visualSim = 0f;
+			int comparisons = 0;
+			float simSum = 0f;
+			for (int i = 0; i < Math.Min(srcFrames.Length, clipFrames.Length); i++) {
 				byte[]? srcFrame = srcFrames[i];
 				byte[]? clipFrame = clipFrames[i];
 				if (srcFrame == null || clipFrame == null) continue;
 
 				float pairSim;
-				if (useP) {
+				if (usePHash) {
 					ulong hSrc = pHash.PerceptualHash.ComputePHashFromGray32x32(srcFrame);
 					ulong hClip = pHash.PerceptualHash.ComputePHashFromGray32x32(clipFrame);
 					pHash.PHashCompare.IsDuplicateByPercent(hSrc, hClip, out pairSim, threshold, strict: true);
@@ -2499,7 +2512,7 @@ namespace VDF.Core {
 				comparisons++;
 			}
 
-			if (comparisons == 0) return true;
+			if (comparisons == 0) return false;
 			visualSim = simSum / comparisons;
 			return visualSim >= threshold;
 		}

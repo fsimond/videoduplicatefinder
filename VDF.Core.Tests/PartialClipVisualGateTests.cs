@@ -68,6 +68,29 @@ public class PartialClipVisualGateTests {
 		Assert.Equal(0f, visualSim);
 	}
 
+	static byte[] Gray(byte value) => Enumerable.Repeat(value, 32 * 32).ToArray();
+
+	[Fact]
+	public void Score_FailsWhenNoFramePairCouldBeDecoded() {
+		// Before the fix every decode failing meant "audio alone decides" and the pair was
+		// reported as visually confirmed.
+		bool pass = ScanEngine.ScorePartialClipFrames(new byte[]?[] { null, null, null }, new byte[]?[] { Gray(1), null, Gray(2) },
+			usePHash: false, threshold: 0.85, out float visualSim);
+
+		Assert.False(pass);
+		Assert.Equal(0f, visualSim);
+	}
+
+	[Fact]
+	public void Score_UsesTheDecodedPairsOnly() {
+		var frame = Gray(120);
+		bool pass = ScanEngine.ScorePartialClipFrames(new byte[]?[] { frame, null }, new byte[]?[] { frame, Gray(5) },
+			usePHash: false, threshold: 0.85, out float visualSim);
+
+		Assert.True(pass);
+		Assert.Equal(1f, visualSim);
+	}
+
 	[Fact]
 	public void Verify_StillKeepsPairsWithUnknownDurations() {
 		// Unchanged: without durations nothing can be placed, and the audio decides.
