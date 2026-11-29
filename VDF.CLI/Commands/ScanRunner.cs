@@ -23,7 +23,7 @@ namespace VDF.CLI.Commands {
 	internal static class ScanRunner {
 		/// <summary>Runs StartSearch() then StartCompare() (the full pipeline).</summary>
 		internal static async Task<HashSet<DuplicateItem>> RunScanAndCompareAsync(ScanEngine engine, CancellationToken ct) {
-			await RunSearchAsync(engine, ct);
+			await RunSearchAsync(engine, ct, compareFollows: true);
 			return await RunCompareAsync(engine, ct);
 		}
 
@@ -74,7 +74,9 @@ namespace VDF.CLI.Commands {
 		}
 
 		/// <summary>Runs StartSearch() only (enumerate files and build hashes).</summary>
-		internal static async Task RunSearchAsync(ScanEngine engine, CancellationToken ct) {
+		/// <param name="compareFollows">True when <see cref="RunCompareAsync"/> runs right after: audio
+		/// fingerprints then wait for the compare, which needs them only for partial-clip candidates.</param>
+		internal static async Task RunSearchAsync(ScanEngine engine, CancellationToken ct, bool compareFollows = false) {
 			var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
 			engine.BuildingHashesDone += OnDone;
@@ -85,7 +87,7 @@ namespace VDF.CLI.Commands {
 			// (RunCompareAsync). Letting StartSearch auto-chain into StartCompare would run the
 			// comparison twice, and the two concurrent SaveDatabase calls crash on the temp
 			// database file (#803).
-			engine.StartSearch(searchAndCompare: false);
+			engine.StartSearch(searchAndCompare: false, compareFollows: compareFollows);
 			await tcs.Task;
 
 			engine.BuildingHashesDone -= OnDone;
