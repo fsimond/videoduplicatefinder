@@ -74,61 +74,54 @@ namespace VDF.Core {
 		}
 
 		/// <summary>
-		/// The keyframe co-reader for the deferred audio pass, or null when the AI partial pass is
-		/// off. Created only once there are fingerprints to extract: it loads the ONNX model and the
-		/// keyframe store, which then stays loaded for that pass (<see cref="TakeDenseStore"/>).
-		/// Tests replace it.
+		/// Test override for the keyframe co-reader used by the deferred audio pass.
 		/// </summary>
 		internal Func<IKeyframeCoReader?>? CreateKeyframeCoReader;
-
-		IKeyframeCoReader? DefaultKeyframeCoReader() {
-			if (!Settings.EnableAiPartialDetection)
-				return null;
-			coReadDenseStore ??= DenseEmbeddingStore.Load();
-			return new DenseKeyframeCoReader(this, coReadDenseStore);
-		}
 
 		/// <summary>Eligible for the AI partial pass (same duration floor as <see cref="ScanForPartialDuplicatesVisual"/>).</summary>
 		static bool QualifiesForAiPartial(FileEntry e) => (e.mediaInfo?.Duration.TotalSeconds ?? 0) >= 3;
 
 		/// <summary>
 		/// Deferred audio fingerprinting, at the start of the audio partial-clip pass. A
-		/// fingerprint decodes the whole file, yet at that point the visual pass has already
-		/// grouped the full duplicates, and of every group only the member that stands in as a
-		/// partial-clip source needs one (<see cref="SelectPartialCandidates"/>). Its copies are
-		/// not read at all. When that member turns out to have no usable audio, the next member
-		/// of the group is fingerprinted instead.
+		/// fingerprint reads the whole file. Skip grouped videos that cannot be sources
+		/// for any eligible clip. Other visual duplicates may have different soundtracks.
 		/// Runs per drive with the gather pass's concurrency caps, honors pause and Stop, leaves
 		/// crash-journal breadcrumbs, checkpoints through the progress reports, and saves the
 		/// database at the end, also after a Stop: the compare's abort path does not save, and
 		/// this work can take hours on a large library.
 		/// </summary>
-		void FingerprintPartialCandidates() {
+		DenseEmbeddingStore? FingerprintPartialCandidates() {
 			bool retry = Settings.AlwaysRetryFailedSampling;
-			var attempted = new HashSet<FileEntry>(ReferenceEqualityComparer.Instance);
 			int extracted = 0, coRead = 0;
 			string label = T("Scan.Stage.AudioFingerprint");
+			DenseEmbeddingStore? coReadStore = null;
 			IKeyframeCoReader? keyframes = null;
-			bool keyframesCreated = false;
 			// Claim the stage before the candidate selection: the previous phase's label and
 			// counters must not sit on screen while it runs (#865).
 			InitProgress(1, label);
 			try {
-				while (!cancelationTokenSource.IsCancellationRequested) {
-					var (candidates, _) = SelectPartialCandidates(DatabaseUtils.Database
-						.Where(e => !e.invalid && !e.IsImage &&
-							(HasUsableAudioFingerprint(e) || NeedsAudioFingerprint(e, true, retry))),
-						preferred: HasUsableAudioFingerprint);
-					var todo = candidates
-						.Where(e => !attempted.Contains(e) && NeedsAudioFingerprint(e, true, retry) && File.Exists(e.Path))
-						.ToList();
-					if (todo.Count == 0)
-						break;
-					foreach (FileEntry e in todo)
-						attempted.Add(e);
-					if (!keyframesCreated) {
-						keyframesCreated = true;
-						keyframes = (CreateKeyframeCoReader ?? DefaultKeyframeCoReader)();
+				var (candidates, existingGroups) = SelectPartialCandidates(DatabaseUtils.Database
+					.Where(e => !e.invalid && !e.IsImage &&
+						(HasUsableAudioFingerprint(e) || NeedsAudioFingerprint(e, true, retry))),
+					includeAllGroupMembers: true);
+				var clips = candidates.Where((_, index) => !existingGroups.ContainsKey(index))
+					.Where(e => e.mediaInfo?.Duration.TotalSeconds >= 1).ToArray();
+				var todo = candidates.Where((entry, i) => NeedsAudioFingerprint(entry, true, retry) &&
+					(!existingGroups.ContainsKey(i) || HasEligibleAudioClip(entry, clips)) && File.Exists(entry.Path)).ToList();
+				if (todo.Count > 0 && !cancelationTokenSource.IsCancellationRequested) {
+					if (CreateKeyframeCoReader != null)
+						keyframes = CreateKeyframeCoReader();
+					else if (Settings.EnableAiPartialDetection) {
+						coReadStore = DenseEmbeddingStore.Load();
+						keyframes = new DenseKeyframeCoReader(this, coReadStore);
+					}
+					// Audio needs every eligible soundtrack, but the dense AI phase still
+					// samples one member per group unless a folder rule is active.
+					HashSet<FileEntry>? aiCandidates = null;
+					if (keyframes != null) {
+						var (videos, _) = SelectPartialCandidates(DatabaseUtils.Database
+							.Where(e => !e.invalid && !e.IsImage && QualifiesForAiPartial(e)));
+						aiCandidates = new HashSet<FileEntry>(videos, ReferenceEqualityComparer.Instance);
 					}
 
 					Logger.Instance.Info($"Partial clip detection: extracting {todo.Count:N0} audio fingerprint(s)...");
@@ -141,7 +134,7 @@ namespace VDF.Core {
 						// The keyframes start first: the keyframe reader waits on the serialized
 						// embedder, so it is the one that falls behind and reads from the cache.
 						Task? keyframeRead = null;
-						if (keyframes != null && QualifiesForAiPartial(entry) && keyframes.NeedsSampling(entry)) {
+						if (keyframes != null && aiCandidates!.Contains(entry) && keyframes.NeedsSampling(entry)) {
 							// Long-running: the read blocks on I/O for the whole file; keep it off the pool.
 							keyframeRead = Task.Factory.StartNew(() => keyframes.Sample(entry), CancellationToken.None,
 								TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -196,8 +189,32 @@ namespace VDF.Core {
 			Logger.Instance.Info($"Partial clip detection: {extracted:N0} audio fingerprint(s) extracted" +
 				(coRead > 0 ? $" ({coRead:N0} with their AI keyframes in the same read)" : "") +
 				(groupedSkipped > 0
-					? $"; {groupedSkipped:N0} full duplicate(s) skipped, another member of their group stands in. A later compare-only run uses cached fingerprints only."
+					? $"; {groupedSkipped:N0} grouped video(s) still without a fingerprint. A later compare-only run uses cached fingerprints only."
 					: "."));
+			return coReadStore;
+		}
+
+		bool HasEligibleAudioClip(FileEntry source, FileEntry[] clips) {
+			double sourceSeconds = source.mediaInfo?.Duration.TotalSeconds ?? 0;
+			if (sourceSeconds < 1)
+				return false;
+
+			// Find the first clip below the near-full-length cutoff in duration order.
+			int lo = 0, hi = clips.Length;
+			while (lo < hi) {
+				int mid = lo + (hi - lo) / 2;
+				if (clips[mid].mediaInfo!.Duration.TotalSeconds / sourceSeconds >= 0.95)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			for (int i = lo; i < clips.Length; i++) {
+				if (clips[i].mediaInfo!.Duration.TotalSeconds / sourceSeconds < Settings.PartialClipMinRatio)
+					break;
+				if (PassesFolderMatchGate(source, clips[i]))
+					return true;
+			}
+			return false;
 		}
 
 		/// <summary>Grouped videos still without a fingerprint: the copies the deferred pass did not need to read.</summary>

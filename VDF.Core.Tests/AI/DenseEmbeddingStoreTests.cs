@@ -94,6 +94,26 @@ public class DenseEmbeddingStoreTests : IDisposable {
 	}
 
 	[Fact]
+	public void Save_UsesTheFolderTheStoreWasOpenedFrom() {
+		string originalPath = DenseEmbeddingStore.StorePath;
+		var original = new DenseEmbeddingStore();
+		original.Put("a.mp4", Record(1));
+		original.Save(keepOnly: null);
+		var opened = DenseEmbeddingStore.Load();
+		opened.Put("a.mp4", Record(2));
+
+		DenseEmbeddingStore.TestOverrideStorePath = Path.Combine(tempDir, "other.db");
+		var other = new DenseEmbeddingStore();
+		other.Put("b.mp4", Record(3));
+		other.Save(keepOnly: null);
+
+		opened.Save(keepOnly: null);
+		Assert.True(DenseEmbeddingStore.Load().TryGet("b.mp4", 1003, 2003, out _));
+		DenseEmbeddingStore.TestOverrideStorePath = originalPath;
+		Assert.True(DenseEmbeddingStore.Load().TryGet("a.mp4", 1002, 2002, out _));
+	}
+
+	[Fact]
 	public void CorruptFile_LoadsAsEmptyStore() {
 		File.WriteAllBytes(DenseEmbeddingStore.StorePath, new byte[] { 1, 2, 3, 4, 5 });
 		Assert.Equal(0, DenseEmbeddingStore.Load().Count);

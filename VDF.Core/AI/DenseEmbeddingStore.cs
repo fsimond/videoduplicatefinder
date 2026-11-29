@@ -53,6 +53,7 @@ namespace VDF.Core.AI {
 		readonly ConcurrentDictionary<string, DenseRecord> records = new(
 			CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 		readonly object saveLock = new();
+		readonly string path = StorePath;
 
 		internal static string StorePath =>
 			TestOverrideStorePath ??
@@ -65,7 +66,7 @@ namespace VDF.Core.AI {
 
 		internal static DenseEmbeddingStore Load() {
 			var store = new DenseEmbeddingStore();
-			string path = StorePath;
+			string path = store.path;
 			if (!File.Exists(path))
 				return store;
 			try {
@@ -131,7 +132,6 @@ namespace VDF.Core.AI {
 		/// only costs recompute time.
 		/// </summary>
 		internal void Save(IReadOnlySet<string>? keepOnly) {
-			string path = StorePath;
 			string tempPath = path + ".tmp";
 			try {
 				lock (saveLock) {

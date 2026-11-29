@@ -82,6 +82,27 @@ public sealed class ResultsPageTests : BunitContext {
 	}
 
 	[Fact]
+	public void AutoSelectSmallestFile_KeepsAFullLengthCopyEvenWhenTheClipIsLarger() {
+		Guid group = Guid.NewGuid();
+		Seed("source.mp4", group).SizeLong = 1000;
+		Seed("copy.mp4", group).SizeLong = 900;
+		var clip = Seed("clip.mp4", group, DuplicateFlags.PartialClip);
+		clip.Duration = TimeSpan.FromSeconds(9);
+		clip.SizeLong = 2000;
+
+		var page = RenderPage();
+		page.FindAll(".dup-card").Single(c => c.TextContent.Contains("source.mp4"))
+			.QuerySelector(".card-check input")!.Change(true);
+		page.Find(".dropdown-wrap > button").Click();
+		page.FindAll(".dropdown-menu button").Single(b => b.TextContent == "Smallest file").Click();
+
+		var selected = page.FindAll(".dup-card.selected").Select(c => c.TextContent).ToList();
+		Assert.Equal(2, selected.Count);
+		Assert.Contains(selected, text => text.Contains("clip.mp4"));
+		Assert.Contains(selected, text => text.Contains("copy.mp4"));
+	}
+
+	[Fact]
 	public void AiAndPartialClipMatches_ShowTheirBadges() {
 		Guid group = Guid.NewGuid();
 		Seed("source.mp4", group);

@@ -71,6 +71,25 @@ public sealed class ResultsGroupActionTests : IDisposable {
 	});
 
 	[Fact]
+	public Task KeepBestInGroup_LeavesTheAvailableFullLengthCopyUnchecked() => HeadlessUi.Run(() => {
+		var vm = new MainWindowVM();
+		Guid group = Guid.NewGuid();
+		var source = Add(vm, group, "movie.mp4");
+		source.Checked = true;
+		var offline = Add(vm, group, "offline.mp4", exists: false);
+		offline.ItemInfo.Duration = TimeSpan.FromSeconds(11);
+		var clip = Add(vm, group, "clip.mp4");
+		clip.ItemInfo.Flags = VDF.Core.DuplicateFlags.PartialClip;
+		clip.ItemInfo.Duration = TimeSpan.FromSeconds(3);
+		clip.ItemInfo.FrameSizeInt = 3840 * 2160;
+
+		vm.KeepBestInGroup(group);
+
+		Assert.False(source.Checked);
+		Assert.True(clip.Checked);
+	});
+
+	[Fact]
 	public Task HideGroupsWithOneFileLeft_HidesGroupsOfOneFileAndItsDeletedTwins() => HeadlessUi.Run(() => {
 		var vm = new MainWindowVM();
 		Guid survivor = Guid.NewGuid(), twoLeft = Guid.NewGuid();

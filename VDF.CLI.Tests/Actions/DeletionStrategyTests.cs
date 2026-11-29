@@ -16,6 +16,7 @@
 
 using System.Text.Json;
 using VDF.CLI.Actions;
+using VDF.Core;
 using VDF.Core.ViewModels;
 
 namespace VDF.CLI.Tests.Actions;
@@ -92,6 +93,21 @@ public class DeletionStrategyTests {
 
 		Assert.Equal(2, toDelete.Count);
 		Assert.DoesNotContain(toDelete, d => d.FrameSizeInt == 3840);
+	}
+
+	[Fact]
+	public void SelectForDeletion_MixedGroup_KeepsAFullLengthCopy() {
+		var source = MakeItem(Group1, size: 1000, durationSeconds: 30, frameSizeInt: 240);
+		var copy = MakeItem(Group1, size: 1001, durationSeconds: 30, frameSizeInt: 240);
+		var clip = MakeItem(Group1, size: 5000, durationSeconds: 9, frameSizeInt: 480);
+		clip.Flags = DuplicateFlags.PartialClip;
+
+		var toDelete = DeletionStrategy.SelectForDeletion(new[] { source, copy, clip }, Strategy.WorstResolution);
+
+		Assert.Equal(2, toDelete.Count);
+		Assert.DoesNotContain(source, toDelete);
+		Assert.Contains(copy, toDelete);
+		Assert.Contains(clip, toDelete);
 	}
 
 	[Fact]

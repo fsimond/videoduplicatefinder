@@ -25,7 +25,7 @@ namespace VDF.Core {
 
 	// Persisted in the scan database and the sampled AI embedding cache. Add a new
 	// value if a future decoder policy changes which pixels or frame are sampled.
-	public enum VideoSamplingMode : byte { Unversioned, FullDecode, FastDecode }
+	public enum VideoSamplingMode : byte { Unversioned, FullDecode, FastDecode, FullDecodeV2, FastDecodeV2 }
 
 	[MemoryPackable(GenerateType.VersionTolerant)]
 	[DebuggerDisplay("{" + nameof(_Path) + ",nq}")]

@@ -15,6 +15,7 @@
 //
 
 using System.CommandLine.Parsing;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 
 namespace VDF.CLI.Actions {
@@ -78,6 +79,7 @@ namespace VDF.CLI.Actions {
 			var toDelete = new List<DuplicateItem>();
 
 			var groups = duplicates.GroupBy(d => d.GroupId);
+			var keptPaths = new HashSet<string>(CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
 			foreach (var group in groups) {
 				var items = group.ToList();
@@ -89,14 +91,18 @@ namespace VDF.CLI.Actions {
 						continue;
 				}
 
-				DuplicateItem keeper = PickKeeper(items, strategy);
+				var candidates = QualityRanker.KeeperCandidates(items, item => item);
+				DuplicateItem keeper = PickKeeper(candidates, strategy);
+				if (!ReferenceEquals(candidates, items))
+					keptPaths.Add(keeper.Path);
 				toDelete.AddRange(items.Where(i => i != keeper));
 			}
 
+			toDelete.RemoveAll(item => keptPaths.Contains(item.Path));
 			return toDelete;
 		}
 
-		static DuplicateItem PickKeeper(List<DuplicateItem> items, Strategy strategy) =>
+		static DuplicateItem PickKeeper(IList<DuplicateItem> items, Strategy strategy) =>
 			strategy switch {
 				Strategy.SmallestFile => items.OrderByDescending(i => i.SizeLong).First(),
 				Strategy.ShortestDuration => items.OrderByDescending(i => i.Duration).First(),
@@ -105,7 +111,7 @@ namespace VDF.CLI.Actions {
 				_ => PickHighestQuality(items)
 			};
 
-		static DuplicateItem PickHighestQuality(List<DuplicateItem> items) {
+		static DuplicateItem PickHighestQuality(IList<DuplicateItem> items) {
 			// Prefer items flagged as best by the scan engine; fall back to highest bitrate
 			var best = items.FirstOrDefault(i => i.IsBestBitRateKbs)
 				?? items.FirstOrDefault(i => i.IsBestFrameSize)

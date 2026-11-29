@@ -13,8 +13,8 @@
 //     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
 // */
 //
-// Audio fingerprints wait for the compare that follows a scan, which decodes them only for
-// partial-clip candidates: one member per full-duplicate group, never its copies.
+// Audio fingerprints wait for the compare that follows a scan. A full duplicate only
+// needs one if there is an eligible shorter clip it could contain.
 
 using System.Collections.Concurrent;
 using VDF.Core.Utils;
@@ -89,22 +89,38 @@ public sealed class DeferredAudioFingerprintTests : IDisposable {
 	}
 
 	[Fact]
-	public void OnlyOneMemberPerGroup_IsFingerprinted_AndTheClipIsStillFound() {
+	public void GroupMembersWithDifferentSoundtracks_AreCheckedForTheClip() {
 		var source = Add("a-source.mp4", 20, SourceFingerprint);
-		var copy = Add("b-source-copy.mp4", 20, SourceFingerprint);
+		var dubbed = Add("0-dubbed-copy.mp4", 20, UnrelatedFingerprint);
 		var clip = Add("clip.mp4", 6, SourceFingerprint[5..11]);
 		Add("unrelated.mp4", 12, UnrelatedFingerprint);
 		var engine = NewEngine();
-		Guid group = Group(engine, source, copy);
+		var keyframes = new FakeKeyframes();
+		engine.CreateKeyframeCoReader = () => keyframes;
+		Guid group = Group(engine, source, dubbed);
 
 		engine.ScanForPartialDuplicates();
 
-		Assert.Equal(new[] { "a-source.mp4", "clip.mp4", "unrelated.mp4" }, extractedNames.OrderBy(n => n));
-		Assert.Null(copy.AudioFingerprint);
-		Assert.Equal((3, 1), engine.LastDeferredFingerprintCounts);
+		Assert.Equal(new[] { "0-dubbed-copy.mp4", "a-source.mp4", "clip.mp4", "unrelated.mp4" }, extractedNames.OrderBy(n => n));
+		Assert.Equal(new[] { "0-dubbed-copy.mp4", "clip.mp4", "unrelated.mp4" }, keyframes.Sampled.OrderBy(n => n));
+		Assert.Equal((4, 0), engine.LastDeferredFingerprintCounts);
 		var clipResult = Assert.Single(engine.Duplicates, d => d.Path == clip.Path);
 		Assert.Equal(group, clipResult.GroupId);
 		Assert.Equal(TimeSpan.FromSeconds(5), clipResult.PartialClipOffset);
+	}
+
+	[Fact]
+	public void GroupWithoutAnEligibleShorterClip_SkipsBothFullCopies() {
+		var source = Add("a.mp4", 20, SourceFingerprint);
+		var copy = Add("b.mp4", 20, SourceFingerprint);
+		Add("similar-duration.mp4", 19, UnrelatedFingerprint);
+		var engine = NewEngine();
+		Group(engine, source, copy);
+
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(new[] { "similar-duration.mp4" }, extractedNames);
+		Assert.Equal((1, 2), engine.LastDeferredFingerprintCounts);
 	}
 
 	[Fact]
@@ -121,12 +137,11 @@ public sealed class DeferredAudioFingerprintTests : IDisposable {
 		Assert.Equal(group, Assert.Single(engine.Duplicates, d => d.Path == clip.Path).GroupId);
 	}
 
-	/// <summary>A member that already has a fingerprint stands in, even when a longer copy has none: nothing is read.</summary>
 	[Fact]
-	public void MemberWithAFingerprint_StandsIn_SoTheGroupIsNotReadAgain() {
+	public void CachedSoundtrack_DoesNotHideAnotherMemberWithMatchingAudio() {
 		var longerCopy = Add("a-longer-copy.mp4", 21, SourceFingerprint);
-		var fingerprinted = Add("b-source.mp4", 20, SourceFingerprint);
-		fingerprinted.AudioFingerprint = SourceFingerprint;
+		var fingerprinted = Add("b-dubbed.mp4", 20, UnrelatedFingerprint);
+		fingerprinted.AudioFingerprint = UnrelatedFingerprint;
 		var clip = Add("clip.mp4", 6, SourceFingerprint[5..11]);
 		clip.AudioFingerprint = SourceFingerprint[5..11];
 		var engine = NewEngine();
@@ -134,7 +149,7 @@ public sealed class DeferredAudioFingerprintTests : IDisposable {
 
 		engine.ScanForPartialDuplicates();
 
-		Assert.Empty(extractedNames);
+		Assert.Equal(new[] { "a-longer-copy.mp4" }, extractedNames);
 		Assert.Equal(group, Assert.Single(engine.Duplicates, d => d.Path == clip.Path).GroupId);
 	}
 

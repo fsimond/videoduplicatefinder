@@ -190,6 +190,8 @@ vdf-cli scan-and-compare \
 | `--settings <file>` | Load full settings from a JSON file | — |
 
 Run a full scan after upgrading from an older video sample cache or changing decode modes.
+The native timestamp fix also refreshes cached video samples once, so samples taken before
+and after the fix use separate cache versions.
 Eligible videos that are available are resampled automatically. Compare-only runs and offline videos use
 cached samples, and videos are compared only within the same sampling mode. Caches from
 before the mode was recorded are treated as a separate group of samples.

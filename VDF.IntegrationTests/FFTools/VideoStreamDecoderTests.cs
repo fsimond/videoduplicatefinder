@@ -14,7 +14,9 @@
 // */
 //
 
+using System.Diagnostics;
 using FFmpeg.AutoGen;
+using VDF.Core.FFTools;
 using VDF.Core.FFTools.FFmpegNative;
 using VDF.IntegrationTests.Fixtures;
 
@@ -25,6 +27,37 @@ public class VideoStreamDecoderTests {
 	readonly FfmpegFixture _fixture;
 
 	public VideoStreamDecoderTests(FfmpegFixture fixture) => _fixture = fixture;
+
+	[SkippableTheory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void TryDecodeFrame_TransportStreamWithTimestampOffset_SeeksRelativeToStart(bool fast) {
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
+		string path = Path.Combine(_fixture.TempDir, $"seek-offset-{fast}.ts");
+		var psi = new ProcessStartInfo(FfmpegEngine.FFmpegPath) { UseShellExecute = false, CreateNoWindow = true };
+		foreach (string arg in new[] {
+			"-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x303030:s=128x96:r=12:d=2",
+			"-f", "lavfi", "-i", "color=c=0xe0e0e0:s=128x96:r=12:d=2",
+			"-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+			"-c:v", "libx264", "-g", "1", "-output_ts_offset", "7", "-f", "mpegts", path,
+		})
+			psi.ArgumentList.Add(arg);
+		using var process = Process.Start(psi)!;
+		if (!process.WaitForExit(30_000)) {
+			process.Kill(entireProcessTree: true);
+			throw new TimeoutException("Failed to generate the MPEG-TS fixture.");
+		}
+		Assert.Equal(0, process.ExitCode);
+
+		using var decoder = new VideoStreamDecoder(path, analysisDecode: fast);
+		Assert.True(decoder.TryDecodeFrame(out var first, TimeSpan.Zero));
+		Assert.True(first.pts > 7 * 90_000);
+		Assert.True(decoder.TryDecodeFrame(out var early, TimeSpan.FromSeconds(1)));
+		Assert.Equal(first.pts + 90_000, early.pts);
+		Assert.True(decoder.TryDecodeFrame(out var late, TimeSpan.FromSeconds(3)));
+		Assert.Equal(first.pts + 270_000, late.pts);
+	}
 
 	/// <summary>
 	/// Sweeps every 0.1s through a clean 2s H.264 file and asserts every in-range

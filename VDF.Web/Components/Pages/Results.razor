@@ -865,10 +865,17 @@ else {
     // === QoL: Keep Best ===
     void KeepBest(List<DuplicateItem> items) {
         if (items.Count < 2) return;
-        var keeper = PickHighestQuality(items);
-        foreach (var item in items)
-            if (item.Path != keeper.Path)
+        var keeper = PickHighestQuality(VDF.Core.Utils.QualityRanker.KeeperCandidates(items, d => d));
+        SelectAllExcept(items, keeper);
+    }
+
+    void SelectAllExcept(IEnumerable<DuplicateItem> items, DuplicateItem keeper) {
+        foreach (var item in items) {
+            if (item.Path == keeper.Path)
+                _selected.Remove(item);
+            else
                 _selected.Add(item);
+        }
     }
 
     // === QoL: Sort Within Group ===
@@ -1029,10 +1036,8 @@ else {
         if (mode == AutoSelectMode.HundredPercentEqual) {
             foreach (var grp in all.GroupBy(d => d.GroupId)) {
                 var items = grp.ToList();
-                if (items.All(i => i.Similarity >= 100f)) {
-                    for (int i = 1; i < items.Count; i++)
-                        _selected.Add(items[i]);
-                }
+                if (items.Count >= 2 && items.All(i => i.Similarity >= 100f))
+                    SelectAllExcept(items, VDF.Core.Utils.QualityRanker.KeeperCandidates(items, d => d)[0]);
             }
             return;
         }
@@ -1042,17 +1047,16 @@ else {
             var groupItems = all.Where(d => d.GroupId == first.GroupId).ToList();
             if (groupItems.Count < 2) { processed.Add(first.GroupId); continue; }
 
+            var candidates = VDF.Core.Utils.QualityRanker.KeeperCandidates(groupItems, d => d);
             DuplicateItem keeper = mode switch {
-                AutoSelectMode.LowestQuality => PickHighestQuality(groupItems),
-                AutoSelectMode.SmallestFile  => groupItems.OrderByDescending(d => d.SizeLong).First(),
-                AutoSelectMode.Oldest        => groupItems.OrderByDescending(d => d.DateCreated).First(),
-                AutoSelectMode.Newest        => groupItems.OrderBy(d => d.DateCreated).First(),
-                _                            => groupItems[0]
+                AutoSelectMode.LowestQuality => PickHighestQuality(candidates),
+                AutoSelectMode.SmallestFile  => candidates.OrderByDescending(d => d.SizeLong).First(),
+                AutoSelectMode.Oldest        => candidates.OrderByDescending(d => d.DateCreated).First(),
+                AutoSelectMode.Newest        => candidates.OrderBy(d => d.DateCreated).First(),
+                _                            => candidates[0]
             };
 
-            foreach (var item in groupItems)
-                if (item.Path != keeper.Path)
-                    _selected.Add(item);
+            SelectAllExcept(groupItems, keeper);
 
             processed.Add(first.GroupId);
         }
@@ -1067,7 +1071,7 @@ else {
         new("Size",          d => d.SizeLong,        videoOnly: false, ascending: true),
     };
 
-    static DuplicateItem PickHighestQuality(List<DuplicateItem> items) =>
+    static DuplicateItem PickHighestQuality(IList<DuplicateItem> items) =>
         VDF.Core.Utils.QualityRanker.PickKeeper(items, WebCriteria, d => d.IsImage);
 
     static string FormatSize(long bytes) {

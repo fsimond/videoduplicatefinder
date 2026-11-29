@@ -202,23 +202,28 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			ffmpeg.av_frame_unref(_pFrame);
 			ffmpeg.av_frame_unref(_pReceivedFrame);
 
-			AVRational timebase = _pFormatContext->streams[_streamIndex]->time_base;
-			double AV_TIME_BASE = (double)timebase.den / timebase.num;
-			long targetPts = Convert.ToInt64(position.TotalSeconds * AV_TIME_BASE);
+			AVStream* stream = _pFormatContext->streams[_streamIndex];
+			double ticksPerSecond = (double)stream->time_base.den / stream->time_base.num;
+			// Like ffmpeg's input -ss, positions are relative to the start of the file.
+			double startPts = _pFormatContext->start_time != ffmpeg.AV_NOPTS_VALUE
+				? _pFormatContext->start_time * (ticksPerSecond / ffmpeg.AV_TIME_BASE)
+				: stream->start_time != ffmpeg.AV_NOPTS_VALUE ? stream->start_time : 0;
+			long targetPts = Convert.ToInt64(startPts + position.TotalSeconds * ticksPerSecond);
+			bool seek = position > TimeSpan.Zero;
 
 			// Only seek when a non-zero position is requested. Seeking to the start is at best a
 			// no-op and on single-frame image demuxers (image2/mjpeg) it overshoots the lone
 			// packet, leaving nothing to decode — which silently broke native still-image decode
 			// and forced a CLI fallback for every JPEG (native analogue of the #801 -ss-on-stills
 			// bug). For position 0 we just decode forward from the start, matching the CLI grabber.
-			if (targetPts > 0) {
+			if (seek) {
 				if (ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0)
 					ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_ANY).ThrowExceptionIfError();
 
 				ffmpeg.avcodec_flush_buffers(_pCodecContext);
 			}
 			// Only after a real seek: position 0 (and still images) decode the first frame anyway.
-			_pCodecContext->skip_frame = skipNonReference && targetPts > 0 ? AVDiscard.AVDISCARD_NONREF : AVDiscard.AVDISCARD_DEFAULT;
+			_pCodecContext->skip_frame = skipNonReference && seek ? AVDiscard.AVDISCARD_NONREF : AVDiscard.AVDISCARD_DEFAULT;
 
 			// Decode forward from keyframe until we reach the target PTS.
 			// Cap iterations to prevent infinite loops on corrupt files.

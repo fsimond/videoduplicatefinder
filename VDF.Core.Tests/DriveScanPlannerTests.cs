@@ -60,7 +60,8 @@ public class DriveScanPlannerTests {
 			Group(@"I:\", DriveSpeedClass.Slow),
 			Group(@"X:\", DriveSpeedClass.Slow),
 		};
-		DriveScanPlanner.ClassifyGroups(groups, NoOverrides, root => root == @"X:\", _ => 20.0, _ => null);
+		var overrides = new Dictionary<string, string> { [@"X:\"] = "HDD" };
+		DriveScanPlanner.ClassifyGroups(groups, overrides, root => root == @"X:\", _ => 20.0, _ => null);
 		Assert.True(groups[1].SpeedClass == DriveSpeedClass.Slow && !groups[1].IsNetwork);
 		Assert.True(groups[2].IsNetwork);
 		groups[0].SpeedClass = DriveSpeedClass.Fast;

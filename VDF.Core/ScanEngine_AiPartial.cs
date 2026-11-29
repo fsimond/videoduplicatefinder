@@ -47,17 +47,6 @@ namespace VDF.Core {
 		/// <summary>What the last dense sampling phase did, for tests and diagnostics.</summary>
 		internal (int Extracted, int Cached, int Failed, int SkippedFailed) LastDenseSamplingCounts { get; private set; }
 
-		DenseEmbeddingStore? coReadDenseStore;
-
-		/// <summary>The keyframe store for the AI partial pass: the one the deferred audio pass already loaded, else from disk.</summary>
-		DenseEmbeddingStore TakeDenseStore() {
-			DenseEmbeddingStore store = coReadDenseStore ?? DenseEmbeddingStore.Load();
-			coReadDenseStore = null;
-			if (store.Count > 0)
-				Logger.Instance.Info($"AI partial detection: keyframe cache loaded ({store.Count:N0} record(s)).");
-			return store;
-		}
-
 		/// <summary>
 		/// Samples the dense keyframes of a video and embeds them into the shared store, or returns
 		/// the cached record. One ONNX session serves every worker; inference is serialized while
@@ -207,7 +196,7 @@ namespace VDF.Core {
 			public void Dispose() => embedder.Dispose();
 		}
 
-		internal void ScanForPartialDuplicatesVisual() {
+		internal void ScanForPartialDuplicatesVisual(DenseEmbeddingStore? coReadStore = null) {
 			// Claim the phase BEFORE the prep work below. Scanning the database for eligible
 			// videos and loading the keyframe sidecar are silent minutes on a large library,
 			// and leaving the previous phase's label ("verifying partial clips") plus its
@@ -227,7 +216,9 @@ namespace VDF.Core {
 			// ── Phase A: dense keyframe embeddings (sidecar-cached) ─────────────
 			// The deferred audio fingerprinting may have loaded the store already and put the
 			// keyframes it read alongside the audio into it (FingerprintPartialCandidates).
-			var store = TakeDenseStore();
+			var store = coReadStore ?? DenseEmbeddingStore.Load();
+			if (store.Count > 0)
+				Logger.Instance.Info($"AI partial detection: keyframe cache loaded ({store.Count:N0} record(s)).");
 			InitProgress(videos.Count, T("Scan.Stage.AiDenseSampling"));
 			var dense = new DenseEmbeddingStore.DenseRecord?[videos.Count];
 			int extracted, cached, failed, skippedFailed;

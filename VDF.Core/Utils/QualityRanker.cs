@@ -15,9 +15,21 @@
 //
 
 using System.Linq;
+using VDF.Core.ViewModels;
 
 namespace VDF.Core.Utils {
 	public static class QualityRanker {
+		/// <summary>Keep an available full-length member when a group also contains partial clips.</summary>
+		public static IList<T> KeeperCandidates<T>(IList<T> items, Func<T, DuplicateItem> itemInfo) {
+			if (!items.Any(item => itemInfo(item).Flags.HasFlag(DuplicateFlags.PartialClip)))
+				return items;
+			var fullLength = items.Where(item => !itemInfo(item).Flags.HasFlag(DuplicateFlags.PartialClip)).ToList();
+			if (fullLength.Count == 0)
+				return items;
+			var available = fullLength.Where(item => File.Exists(itemInfo(item).Path)).ToList();
+			return available.Count > 0 ? available : fullLength;
+		}
+
 		public sealed class Criterion<T> {
 			public string Name { get; }
 			public Func<T, IComparable> Accessor { get; }

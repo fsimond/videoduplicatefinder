@@ -1940,7 +1940,7 @@ Non-Windows setup:
 			if (groupItems.Count < 2) return;
 
 			var keep = VDF.Core.Utils.QualityRanker.PickKeeper(
-				groupItems,
+				VDF.Core.Utils.QualityRanker.KeeperCandidates(groupItems, d => d.ItemInfo),
 				ActiveQualityCriteria,
 				d => d.ItemInfo.IsImage);
 

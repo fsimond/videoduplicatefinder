@@ -426,12 +426,13 @@ namespace VDF.Core {
 				Logger.Instance.Info(T("Log.ScanForDuplicates"));
 				if (!cancelationTokenSource.IsCancellationRequested)
 					await Task.Run(ScanForDuplicates, cancelationTokenSource.Token);
+				AI.DenseEmbeddingStore? coReadStore = null;
 				if (!cancelationTokenSource.IsCancellationRequested && Settings.EnablePartialClipDetection)
-					await Task.Run(ScanForPartialDuplicates, cancelationTokenSource.Token);
+					coReadStore = await Task.Run(ScanForPartialDuplicates, cancelationTokenSource.Token);
 				// After the audio pass: videos it already grouped are excluded, the visual
 				// pass only adds pairs audio could not see (no/replaced audio, music-only).
 				if (!cancelationTokenSource.IsCancellationRequested && Settings.EnableAiPartialDetection)
-					await Task.Run(ScanForPartialDuplicatesVisual, cancelationTokenSource.Token);
+					await Task.Run(() => ScanForPartialDuplicatesVisual(coReadStore), cancelationTokenSource.Token);
 				if (!cancelationTokenSource.IsCancellationRequested)
 					await Task.Run(BackfillTrackLanguages, cancelationTokenSource.Token);
 				if (cancelationTokenSource.IsCancellationRequested) {
@@ -1044,7 +1045,7 @@ namespace VDF.Core {
 			try {
 				// per-file analysis reports its own sub-stages
 				InitProgress(DatabaseUtils.Database.Count, "");
-				VideoSamplingMode samplingMode = Settings.FastAnalysisDecode ? VideoSamplingMode.FastDecode : VideoSamplingMode.FullDecode;
+				VideoSamplingMode samplingMode = Settings.FastAnalysisDecode ? VideoSamplingMode.FastDecodeV2 : VideoSamplingMode.FullDecodeV2;
 				// Only in-scope entries count toward a drive's done/total — out-of-scope ones
 				// are skipped in microseconds and would otherwise dilute the drive bars.
 				bool CountsTowardDriveProgress(FileEntry entry) =>
@@ -2168,12 +2169,13 @@ namespace VDF.Core {
 		/// using audio fingerprint sliding-window matching.  Results are added to Duplicates.
 		/// The comparison loop runs in parallel; grouping is applied sequentially afterward.
 		/// </summary>
-		internal void ScanForPartialDuplicates() {
+		internal AI.DenseEmbeddingStore? ScanForPartialDuplicates() {
+			AI.DenseEmbeddingStore? coReadStore = null;
 			if (deferredAudioPending) {
 				deferredAudioPending = false;
-				FingerprintPartialCandidates();
+				coReadStore = FingerprintPartialCandidates();
 				if (cancelationTokenSource.IsCancellationRequested)
-					return;
+					return null;
 			}
 			Logger.Instance.Info("Partial clip detection: building fingerprint index...");
 
@@ -2182,11 +2184,11 @@ namespace VDF.Core {
 			// at 100% and produce meaningless partial-clip groups. Older scan databases written
 			// before this check may still contain all-zero fingerprints, so filter at read time.
 			var (videos, existingGroups) = SelectPartialCandidates(DatabaseUtils.Database
-				.Where(e => !e.invalid && !e.IsImage && HasUsableAudioFingerprint(e)));
+				.Where(e => !e.invalid && !e.IsImage && HasUsableAudioFingerprint(e)), includeAllGroupMembers: true);
 
 			if (videos.Count < 2) {
 				Logger.Instance.Info("Partial clip detection: fewer than 2 eligible videos, skipping.");
-				return;
+				return coReadStore;
 			}
 
 			Logger.Instance.Info($"Partial clip detection: comparing {videos.Count} video(s) (fingerprint blocks: min={videos.Min(e => e.AudioFingerprint!.Length)}, max={videos.Max(e => e.AudioFingerprint!.Length)})...");
@@ -2228,6 +2230,7 @@ namespace VDF.Core {
 					$"[Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)"));
 
 			Logger.Instance.Info($"Partial clip detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
+			return coReadStore;
 		}
 
 		/// <summary>
@@ -2235,13 +2238,11 @@ namespace VDF.Core {
 		/// every candidate an earlier pass already grouped, mapped to that group.
 		/// Grouped videos stay out as clips, but keep serving as sources: skipping them entirely
 		/// made a clip disappear as soon as a full copy of its source was added. A clip found
-		/// that way joins the existing group. With no folder rule one member per group (the
-		/// longest, path order on ties) is enough, since its full copies match the same clips;
-		/// the folder gate runs per pair, so with a folder rule every member stays a candidate.
-		/// Members <paramref name="preferred"/> accepts stand in first, so the deferred audio pass
-		/// picks a member that already has a fingerprint instead of reading another one.
+		/// that way joins the existing group. Audio must consider every member because a
+		/// visual match can have a different soundtrack. When a folder rule is active,
+		/// either pass needs all members because the folder gate runs per pair.
 		/// </summary>
-		(List<FileEntry> Videos, Dictionary<int, Guid> ExistingGroups) SelectPartialCandidates(IEnumerable<FileEntry> usable, Func<FileEntry, bool>? preferred = null) {
+		(List<FileEntry> Videos, Dictionary<int, Guid> ExistingGroups) SelectPartialCandidates(IEnumerable<FileEntry> usable, bool includeAllGroupMembers = false) {
 			StringComparer pathComparer = CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 			var groupOf = new Dictionary<string, Guid>(pathComparer);
 			foreach (DuplicateItem d in Duplicates)
@@ -2258,12 +2259,11 @@ namespace VDF.Core {
 					membersByGroup[group] = new List<FileEntry> { e };
 			}
 
-			bool everyMember = Settings.FolderMatchMode != FolderMatchMode.None;
+			bool everyMember = includeAllGroupMembers || Settings.FolderMatchMode != FolderMatchMode.None;
 			var sourceGroup = new Dictionary<FileEntry, Guid>(ReferenceEqualityComparer.Instance);
 			foreach (var (group, members) in membersByGroup) {
 				var ordered = members
-					.OrderByDescending(e => preferred?.Invoke(e) == true)
-					.ThenByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
+					.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
 					.ThenBy(e => e.Path, StringComparer.Ordinal);
 				foreach (FileEntry member in everyMember ? ordered : ordered.Take(1)) {
 					candidates.Add(member);

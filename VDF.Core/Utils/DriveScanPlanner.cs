@@ -225,14 +225,14 @@ namespace VDF.Core.Utils {
 											Func<DriveScanGroup, double?> probeSeekLatencyMs,
 											Func<string, bool?>? osSeekPenaltyQuery = null) {
 			foreach (DriveScanGroup group in groups) {
+				group.IsNetwork = isNetworkRoot(group.Root);
 				if (TryGetOverride(overrides, group.Root, out DriveSpeedClass overridden)) {
 					group.SpeedClass = overridden;
 					group.ClassSource = "user override";
 					continue;
 				}
-				if (isNetworkRoot(group.Root)) {
+				if (group.IsNetwork) {
 					group.SpeedClass = DriveSpeedClass.Slow;
-					group.IsNetwork = true;
 					group.ClassSource = "network share";
 					continue;
 				}
