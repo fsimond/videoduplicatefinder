@@ -14,6 +14,7 @@
 // */
 //
 
+using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -28,8 +29,8 @@ namespace VDF.Core.AI {
 
 	/// <summary>
 	/// Locates and downloads the two native components AI matching needs: the ONNX Runtime
-	/// library (per-RID archive from the official microsoft/onnxruntime GitHub release,
-	/// pinned version) and the DINOv2-small embedding model (SHA256-pinned). Nothing is
+	/// library (from Microsoft's official Microsoft.ML.OnnxRuntime NuGet package, pinned
+	/// version and SHA512) and the DINOv2-small embedding model (SHA256-pinned). Nothing is
 	/// bundled with VDF releases — the FFmpeg pattern: opt-in download on first use into
 	/// <c>{StateFolder}/ai</c>. Under Native AOT the OnnxRuntime *Managed* wrapper is pure
 	/// P/Invoke; a DllImport resolver points its "onnxruntime" import at the downloaded
@@ -50,6 +51,11 @@ namespace VDF.Core.AI {
 		const string ModelPrimaryUrl = "https://github.com/0x90d/videoduplicatefinder/releases/download/ai-models-v1/dinov2-small-int8.onnx";
 		const string ModelFallbackUrl = "https://huggingface.co/Xenova/dinov2-small/resolve/main/onnx/model_quantized.onnx";
 		const string VersionMarkerFileName = "runtime.version";
+		/// <summary>
+		/// SHA512 (base64, as NuGet publishes it) of microsoft.ml.onnxruntime.<see cref="RuntimeVersion"/>.nupkg.
+		/// Update together with <see cref="RuntimeVersion"/>.
+		/// </summary>
+		public const string RuntimeNuGetSha512 = "sVAnmG5xfi4JW7YU70jY6z4kSWaCt39tnyRHnqy7QlLIHA4RZ+mBBnzKUKAjhJYyTyPDPy92Wui7MY/kFgs2mA==";
 
 		public static string AiFolder => TestAiFolder.Value ?? Path.Combine(CoreUtils.StateFolder, "ai");
 		public static string ModelPath => TestOverrideModelPath ?? Path.Combine(AiFolder, ModelFileName);
@@ -210,20 +216,46 @@ namespace VDF.Core.AI {
 			return missing;
 		}
 
-		internal static (Uri Url, string ArchiveFileName) GetRuntimeDownloadPlan() {
+		/// <summary>
+		/// Where an ONNX Runtime download comes from and where its native libraries sit inside.
+		/// <paramref name="Sha512Base64"/> is checked against the downloaded archive when set.
+		/// </summary>
+		internal sealed record RuntimeDownloadPlan(string Source, Uri Url, string ArchiveFileName, ArchiveKind Kind,
+			string LibraryDirectory, string? Sha512Base64);
+
+		/// <summary>
+		/// Download sources for the runtime, tried in order. The NuGet package is the primary:
+		/// NuGet.org keeps published packages immutable and available, and the hash is pinned.
+		/// It holds every platform (~120 MB). The per-platform archives of the GitHub release
+		/// are smaller but no longer reliable: github.com/microsoft/onnxruntime returned 404 in
+		/// November 2026, which broke the first-use download on every new install. They stay
+		/// as a fallback.
+		/// </summary>
+		internal static IReadOnlyList<RuntimeDownloadPlan> GetRuntimeDownloadPlans() {
 			string os =
 				RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win" :
 				RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "osx" :
 				RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? "linux" :
 				throw new PlatformNotSupportedException("AI matching is not supported on this operating system.");
 			string arch = RuntimeInformation.ProcessArchitecture switch {
-				Architecture.X64 => os == "osx" ? "x86_64" : "x64",
-				Architecture.Arm64 => os == "linux" ? "aarch64" : "arm64",
+				Architecture.X64 => "x64",
+				Architecture.Arm64 => "arm64",
 				_ => throw new PlatformNotSupportedException($"AI matching is not supported on {RuntimeInformation.ProcessArchitecture}.")
 			};
+			string nupkg = $"microsoft.ml.onnxruntime.{RuntimeVersion}.nupkg";
+			var nuget = new RuntimeDownloadPlan("NuGet",
+				new Uri($"https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/{RuntimeVersion}/{nupkg}"),
+				nupkg, ArchiveKind.Zip, $"runtimes/{os}-{arch}/native", RuntimeNuGetSha512);
+
+			// The release archives name the architectures differently (osx-x86_64, linux-aarch64).
+			string releaseArch = arch == "x64" ? (os == "osx" ? "x86_64" : "x64") : (os == "linux" ? "aarch64" : "arm64");
 			string ext = os == "win" ? "zip" : "tgz";
-			string file = $"onnxruntime-{os}-{arch}-{RuntimeVersion}.{ext}";
-			return (new Uri($"https://github.com/microsoft/onnxruntime/releases/download/v{RuntimeVersion}/{file}"), file);
+			string file = $"onnxruntime-{os}-{releaseArch}-{RuntimeVersion}.{ext}";
+			var release = new RuntimeDownloadPlan("GitHub",
+				new Uri($"https://github.com/microsoft/onnxruntime/releases/download/v{RuntimeVersion}/{file}"),
+				file, os == "win" ? ArchiveKind.Zip : ArchiveKind.TarGz, "lib", Sha512Base64: null);
+
+			return new[] { nuget, release };
 		}
 
 		/// <summary>Downloads whatever is missing (runtime and/or model). Safe to call when Ready.</summary>
@@ -236,8 +268,8 @@ namespace VDF.Core.AI {
 				downloads.Add(ct => DownloadRuntimeAsync(http, progress, ct));
 			if (!File.Exists(ModelPath))
 				downloads.Add(ct => DownloadModelAsync(http, progress, ct));
-			// The two archives come from different hosts (onnxruntime GitHub release vs
-			// the model mirror), so fetching them concurrently roughly halves the
+			// The two downloads come from different hosts (NuGet.org vs the model
+			// mirror), so fetching them concurrently roughly halves the
 			// first-use wait. Consumers already key progress off AiDownloadProgress.Step.
 			await RunDownloadsAsync(downloads, token);
 		}
@@ -281,22 +313,61 @@ namespace VDF.Core.AI {
 		}
 
 		static async Task DownloadRuntimeAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
-			(Uri url, string archiveName) = GetRuntimeDownloadPlan();
+			var failures = new List<string>();
+			Exception? first = null;
+			foreach (RuntimeDownloadPlan plan in GetRuntimeDownloadPlans()) {
+				try {
+					await DownloadRuntimeFromAsync(http, plan, progress, token);
+					return;
+				}
+				catch (Exception e) when (e is not OperationCanceledException) {
+					first ??= e;
+					failures.Add($"{plan.Source}: {e.Message}");
+					Logger.Instance.Warn($"ONNX Runtime download from {plan.Source} ({plan.Url}) failed: {e.Message}");
+				}
+			}
+			throw new IOException($"ONNX Runtime {RuntimeVersion} could not be downloaded ({string.Join("; ", failures)}). " +
+				$"You can place it into '{AiFolder}' by hand: the onnxruntime library files and a '{VersionMarkerFileName}' file containing {RuntimeVersion}.", first);
+		}
+
+		static async Task DownloadRuntimeFromAsync(HttpClient http, RuntimeDownloadPlan plan, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
 			// Per-attempt temp dir: a fixed shared path let two VDF processes (GUI + CLI,
 			// or Web + CLI in one container) clobber each other's in-progress download —
 			// FileShare.None collisions, or one process's cleanup deleting the other's files.
 			string tempRoot = Path.Combine(Path.GetTempPath(), $"VDF.AiDownload.{Guid.NewGuid():N}");
 			Directory.CreateDirectory(tempRoot);
-			string archivePath = Path.Combine(tempRoot, archiveName);
+			string archivePath = Path.Combine(tempRoot, plan.ArchiveFileName);
 			try {
 				string runtimeStep = $"ONNX Runtime {RuntimeVersion}";
-				await DownloadUtils.DownloadFileAsync(http, url, archivePath, runtimeStep,
+				await DownloadUtils.DownloadFileAsync(http, plan.Url, archivePath, runtimeStep,
 					(done, total) => progress?.Report(new AiDownloadProgress(runtimeStep, done, total)), token);
+
+				if (plan.Sha512Base64 != null) {
+					string hash;
+					await using (var archive = File.OpenRead(archivePath))
+						hash = Convert.ToBase64String(await SHA512.HashDataAsync(archive, token));
+					if (!string.Equals(hash, plan.Sha512Base64, StringComparison.Ordinal))
+						throw new IOException($"the download failed the integrity check (SHA512 {hash}, expected {plan.Sha512Base64})");
+				}
 
 				string extractDir = Path.Combine(tempRoot, "extracted");
 				Directory.CreateDirectory(extractDir);
-				ArchiveUtils.Extract(archivePath, extractDir,
-					archiveName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? ArchiveKind.Zip : ArchiveKind.TarGz);
+				string? libDir;
+				if (plan.Kind == ArchiveKind.Zip && plan.LibraryDirectory.Contains('/')) {
+					// The NuGet package holds every platform (~220 MB unpacked); take this one's folder only.
+					libDir = Path.Combine(extractDir, "native");
+					if (ExtractZipFolder(archivePath, plan.LibraryDirectory, libDir) == 0)
+						libDir = null;
+				}
+				else {
+					ArchiveUtils.Extract(archivePath, extractDir, plan.Kind);
+					libDir = FindRuntimeLibraryDirectory(extractDir, plan.LibraryDirectory);
+				}
+				if (libDir == null)
+					throw new IOException($"the archive has no '{plan.LibraryDirectory}' directory ({plan.ArchiveFileName})");
+				string[] libraries = Directory.EnumerateFiles(libDir).Where(IsRuntimeLibraryFile).ToArray();
+				if (libraries.Length == 0)
+					throw new IOException($"the archive's '{plan.LibraryDirectory}' directory holds no ONNX Runtime library ({plan.ArchiveFileName})");
 
 				// Purge any previously installed runtime BEFORE copying: the Linux/macOS
 				// library names carry the version (libonnxruntime.so.1.23.2), so upgraded
@@ -309,23 +380,61 @@ namespace VDF.Core.AI {
 					if (oldName.Contains("onnxruntime", StringComparison.OrdinalIgnoreCase))
 						try { File.Delete(old); } catch { /* loaded/locked — overwritten below */ }
 				}
-
-				// Archives lay out onnxruntime-<rid>-<ver>/lib/<libraries>; flatten lib/ into AiFolder.
-				string? libDir = Directory.EnumerateDirectories(extractDir, "lib", SearchOption.AllDirectories).FirstOrDefault();
-				if (libDir == null)
-					throw new IOException($"Downloaded ONNX Runtime archive has no lib/ directory ({archiveName}).");
-				foreach (string file in Directory.EnumerateFiles(libDir)) {
-					string name = Path.GetFileName(file);
-					if (name.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)) continue;
-					File.Copy(file, Path.Combine(AiFolder, name), overwrite: true);
-				}
+				foreach (string file in libraries)
+					File.Copy(file, Path.Combine(AiFolder, Path.GetFileName(file)), overwrite: true);
 				await File.WriteAllTextAsync(Path.Combine(AiFolder, VersionMarkerFileName), RuntimeVersion, token);
 				if (FindRuntimeLibrary() == null)
-					throw new IOException("ONNX Runtime archive extracted but no runtime library was found in it.");
+					throw new IOException("the archive was extracted but no runtime library was found in it");
 			}
 			finally {
 				try { Directory.Delete(tempRoot, true); } catch { }
 			}
+		}
+
+		/// <summary>
+		/// The extracted directory holding the native libraries: <paramref name="relative"/> under
+		/// <paramref name="root"/> (NuGet: runtimes/&lt;rid&gt;/native), or for a single-segment name
+		/// the first directory of that name at any depth (release archives:
+		/// onnxruntime-&lt;rid&gt;-&lt;version&gt;/lib).
+		/// </summary>
+		internal static string? FindRuntimeLibraryDirectory(string root, string relative) {
+			if (relative.Contains('/')) {
+				string direct = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+				return Directory.Exists(direct) ? direct : null;
+			}
+			return Directory.EnumerateDirectories(root, relative, SearchOption.AllDirectories).FirstOrDefault();
+		}
+
+		/// <summary>
+		/// Extracts the files directly inside <paramref name="folder"/> (a '/'-separated path in the
+		/// zip) into <paramref name="destination"/>, by file name only, so no entry can land outside
+		/// it. Returns how many files were extracted.
+		/// </summary>
+		internal static int ExtractZipFolder(string zipPath, string folder, string destination) {
+			string prefix = folder.TrimEnd('/') + "/";
+			int count = 0;
+			using ZipArchive zip = ZipFile.OpenRead(zipPath);
+			foreach (ZipArchiveEntry entry in zip.Entries) {
+				string fullName = entry.FullName.Replace('\\', '/');
+				if (!fullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+					continue;
+				string rest = fullName[prefix.Length..];
+				if (rest.Length == 0 || rest.Contains('/'))
+					continue; // the folder itself, or a subfolder
+				Directory.CreateDirectory(destination);
+				entry.ExtractToFile(Path.Combine(destination, rest), overwrite: true);
+				count++;
+			}
+			return count;
+		}
+
+		/// <summary>The files worth installing: shared libraries, not import libraries (.lib) or debug symbols.</summary>
+		internal static bool IsRuntimeLibraryFile(string path) {
+			string name = Path.GetFileName(path);
+			return name.Contains("onnxruntime", StringComparison.OrdinalIgnoreCase) &&
+				(name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+				 name.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) ||
+				 name.Contains(".so", StringComparison.OrdinalIgnoreCase));
 		}
 
 		static async Task DownloadModelAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) {

@@ -37,7 +37,7 @@ namespace VDF.CLI.Commands {
 				return;
 			if (VDF.Core.AI.AiComponents.IsReady)
 				return;
-			Console.Error.WriteLine($"[scan] Downloading AI components (ONNX Runtime {VDF.Core.AI.AiComponents.RuntimeVersion} + model, ~100 MB) to '{VDF.Core.AI.AiComponents.AiFolder}'...");
+			Console.Error.WriteLine($"[scan] Downloading AI components (ONNX Runtime {VDF.Core.AI.AiComponents.RuntimeVersion} + model, ~140 MB) to '{VDF.Core.AI.AiComponents.AiFolder}'...");
 			// One line per ~5 MB, not per chunk — CI logs stay readable. Buckets are
 			// per step: the runtime and model download concurrently, and a shared
 			// counter would swallow whichever step reaches a bucket second.

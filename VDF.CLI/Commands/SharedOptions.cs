@@ -164,7 +164,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<bool> AiMatching = new("--ai-matching") {
-			Description = "Additional AI matching pass with neural image embeddings: finds cropped, mirrored or heavily edited copies the classic methods miss. Downloads the AI components (ONNX Runtime + model, ~100 MB) on first use."
+			Description = "Additional AI matching pass with neural image embeddings: finds cropped, mirrored or heavily edited copies the classic methods miss. Downloads the AI components (ONNX Runtime + model, ~140 MB) on first use."
 		};
 
 		internal static readonly Option<float> AiPercent = new("--ai-percent") {

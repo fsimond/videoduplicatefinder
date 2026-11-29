@@ -21,20 +21,90 @@ namespace VDF.Core.Tests.AI;
 
 public class AiComponentsTests {
 
-	[Fact]
-	public void RuntimeDownloadPlan_TargetsPinnedVersionForCurrentPlatform() {
-		(Uri url, string archive) = AiComponents.GetRuntimeDownloadPlan();
+	static string CurrentRid =>
+		(RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win" : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "osx" : "linux") + "-" +
+		(RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64");
 
-		Assert.Contains(AiComponents.RuntimeVersion, archive);
-		Assert.Contains("github.com/microsoft/onnxruntime/releases/download", url.AbsoluteUri);
-		Assert.Contains($"v{AiComponents.RuntimeVersion}", url.AbsoluteUri);
+	[Fact]
+	public void RuntimeDownloadPlans_PreferThePinnedNuGetPackage() {
+		var plans = AiComponents.GetRuntimeDownloadPlans();
+
+		var nuget = plans[0];
+		Assert.Equal("NuGet", nuget.Source);
+		Assert.Equal($"https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/{AiComponents.RuntimeVersion}/microsoft.ml.onnxruntime.{AiComponents.RuntimeVersion}.nupkg",
+			nuget.Url.AbsoluteUri);
+		Assert.Equal($"runtimes/{CurrentRid}/native", nuget.LibraryDirectory);
+		Assert.Equal(AiComponents.RuntimeNuGetSha512, nuget.Sha512Base64);
+	}
+
+	[Fact]
+	public void RuntimeDownloadPlans_KeepTheGitHubReleaseAsFallback() {
+		var release = AiComponents.GetRuntimeDownloadPlans()[1];
+
+		Assert.Equal("GitHub", release.Source);
+		Assert.Contains("github.com/microsoft/onnxruntime/releases/download", release.Url.AbsoluteUri);
+		Assert.Contains($"v{AiComponents.RuntimeVersion}", release.Url.AbsoluteUri);
+		Assert.Contains(AiComponents.RuntimeVersion, release.ArchiveFileName);
+		Assert.Equal("lib", release.LibraryDirectory);
 		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
-			Assert.StartsWith("onnxruntime-win-", archive);
-			Assert.EndsWith(".zip", archive);
+			Assert.StartsWith("onnxruntime-win-", release.ArchiveFileName);
+			Assert.EndsWith(".zip", release.ArchiveFileName);
 		}
 		else {
-			Assert.EndsWith(".tgz", archive);
+			Assert.EndsWith(".tgz", release.ArchiveFileName);
 		}
+	}
+
+	[Fact]
+	public void RuntimeNuGetSha512_IsPinned() {
+		// The download verifies against this constant — a typo would brick the feature.
+		Assert.Equal(64, Convert.FromBase64String(AiComponents.RuntimeNuGetSha512).Length);
+	}
+
+	[Fact]
+	public void ExtractZipFolder_TakesOnlyTheFilesOfThatFolder() {
+		string root = Path.Combine(Path.GetTempPath(), "vdf-ai-zip-" + Guid.NewGuid().ToString("N"));
+		Directory.CreateDirectory(root);
+		try {
+			string zipPath = Path.Combine(root, "package.nupkg");
+			using (var zip = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create)) {
+				foreach (string name in new[] {
+					"runtimes/win-x64/native/onnxruntime.dll",
+					"runtimes/win-x64/native/onnxruntime.lib",
+					"runtimes/win-x64/native/sub/other.dll",
+					"runtimes/linux-x64/native/libonnxruntime.so",
+					"runtimes/win-x64/native/../../../evil.dll",
+				}) {
+					using var writer = new StreamWriter(zip.CreateEntry(name).Open());
+					writer.Write(name);
+				}
+			}
+			string target = Path.Combine(root, "native");
+
+			int count = AiComponents.ExtractZipFolder(zipPath, "runtimes/win-x64/native", target);
+
+			Assert.Equal(2, count);
+			Assert.Equal(new[] { "onnxruntime.dll", "onnxruntime.lib" },
+				Directory.GetFiles(target).Select(Path.GetFileName).OrderBy(n => n));
+			Assert.False(File.Exists(Path.Combine(root, "evil.dll")));
+			Assert.Equal(0, AiComponents.ExtractZipFolder(zipPath, "runtimes/osx-arm64/native", Path.Combine(root, "none")));
+		}
+		finally {
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Theory]
+	[InlineData("onnxruntime.dll", true)]
+	[InlineData("onnxruntime_providers_shared.dll", true)]
+	[InlineData("libonnxruntime.so", true)]
+	[InlineData("libonnxruntime.so.1.23.2", true)]
+	[InlineData("libonnxruntime.1.23.2.dylib", true)]
+	[InlineData("onnxruntime.lib", false)]
+	[InlineData("onnxruntime.pdb", false)]
+	[InlineData("README.md", false)]
+	public void IsRuntimeLibraryFile_KeepsSharedLibrariesOnly(string name, bool expected) {
+		Assert.Equal(expected, AiComponents.IsRuntimeLibraryFile(Path.Combine("x", name)));
 	}
 
 	[Fact]
