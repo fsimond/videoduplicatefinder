@@ -209,9 +209,10 @@ namespace VDF.Core {
 		}
 
 		/// <summary>
-		/// Runs <paramref name="process"/> for every index of <paramref name="entries"/> with the
-		/// gather pass's per-drive concurrency (#857): passes that read whole files off disk must
-		/// not pile every worker onto one spinning disk or network share. A maximum parallelism
+		/// Runs <paramref name="process"/> for every index of <paramref name="entries"/> for the
+		/// passes that read whole files off disk, all drives at once, each at its own concurrency
+		/// (#857): the gather pass's caps, except that a local hard disk reads one file at a time
+		/// (<see cref="DriveScanPlanner.UseOneStreamOnLocalSlowDrives"/>). A maximum parallelism
 		/// of 1 keeps its documented promise of one file at a time. Returns when every drive is
 		/// done or the scan was stopped.
 		/// </summary>
@@ -232,6 +233,7 @@ namespace VDF.Core {
 					group => DriveScanPlanner.ProbeSeekLatencyMs(group.Entries),
 					DriveScanPlanner.QueryHasSeekPenalty);
 				DriveScanPlanner.AssignParallelism(driveGroups, Settings.MaxDegreeOfParallelism, Settings.HddMaxDegreeOfParallelism, Environment.ProcessorCount);
+				DriveScanPlanner.UseOneStreamOnLocalSlowDrives(driveGroups);
 				var driveTasks = new List<Task>(driveGroups.Count);
 				for (int g = 0; g < driveGroups.Count; g++) {
 					DriveScanGroup group = driveGroups[g];
