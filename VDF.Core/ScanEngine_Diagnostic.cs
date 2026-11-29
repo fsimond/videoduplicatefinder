@@ -70,9 +70,7 @@ namespace VDF.Core {
 
 			// PrepareSearch() applies these statics at scan start; the test has to do
 			// the same so sampling runs with the configured acceleration/arguments.
-			FfmpegEngine.HardwareAccelerationMode = Settings.HardwareAccelerationMode;
-			FfmpegEngine.CustomFFArguments = Settings.CustomFFArguments;
-			FfmpegEngine.UseNativeBinding = Settings.UseNativeFfmpegBinding;
+			ApplyDecodeSettings();
 
 			// ── File checks ─────────────────────────────────────────────────
 			sb.AppendLine("--- File checks ---");

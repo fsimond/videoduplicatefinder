@@ -481,9 +481,7 @@ namespace VDF.Core {
 
 			CancelAllTasks();
 
-			FfmpegEngine.HardwareAccelerationMode = Settings.HardwareAccelerationMode;
-			FfmpegEngine.CustomFFArguments = Settings.CustomFFArguments;
-			FfmpegEngine.UseNativeBinding = Settings.UseNativeFfmpegBinding;
+			ApplyDecodeSettings();
 			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 			DatabaseUtils.InvalidateDatabaseFolder();
 			ScanCrashJournal.Initialize(DatabaseUtils.GetDatabaseFolderPath());
@@ -563,6 +561,8 @@ namespace VDF.Core {
 			// union pass only reads cached embeddings at compare time and needs nothing.
 			if (Settings.EnableAiPartialDetection)
 				AI.AiComponents.EnsureReady();
+			// The partial-clip visual gate decodes frames during compare-only runs too.
+			ApplyDecodeSettings();
 			if (positionList.Count == 0) {
 				// Fresh process running compare-only (CLI 'compare' on an existing database):
 				// the list is built during PrepareSearch, which never ran here (issue #790).
@@ -604,6 +604,15 @@ namespace VDF.Core {
 				ElapsedTimer.Reset();
 
 			isScanning = true;
+		}
+
+		/// <summary>
+		/// Decode settings for this run, including whether native decoding is isolated in decode
+		/// workers; the crash journal only has work to do while native decoding runs in process.
+		/// </summary>
+		void ApplyDecodeSettings() {
+			FfmpegEngine.ApplyDecodeSettings(Settings);
+			ScanCrashJournal.Suspended = FfmpegEngine.DecodeWorkers != null;
 		}
 
 		void CancelAllTasks() {
@@ -1117,9 +1126,40 @@ namespace VDF.Core {
 							return ValueTask.CompletedTask;
 						}
 
+						// Native binding: the probe opens the decoder the sampling below needs anyway
+						// and reads the media info from it, instead of an ffprobe process that opens
+						// and analyses the file a second time. Ownership passes to the sampler.
+						// Isolated native decoding: a decode worker probes and samples in one go.
+						FFTools.FFmpegNative.VideoStreamDecoder? probeDecoder = null;
+						FFTools.DecodeWorker.WorkerSampleResult? prefetchedSamples = null;
 						if (entry.mediaInfo == null && !entry.IsImage) {
 							ReportProgress(entry.Path, T("Scan.Stage.Probing"));
-							MediaInfo? info = FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
+							MediaInfo? info = null;
+							if (FfmpegEngine.DecodeWorkers != null) {
+								prefetchedSamples = FfmpegEngine.ProbeAndSampleInWorker(entry, positionList, Settings.MaxSamplingDurationSeconds,
+									aiEmbeddingPipeline, Settings.ExtendedFFToolsLogging, out bool workerCrashed);
+								if (workerCrashed) {
+									// Like a crash-journal quarantine (#861): skipped from now on unless
+									// "Always retry failed sampling".
+									Logger.Instance.Warn($"'{entry.Path}' crashed the native decoder; the file is excluded from this and future scans (unless 'Always retry failed sampling' is enabled).");
+									entry.invalid = true;
+									entry.Flags.Set(EntryFlags.ThumbnailError);
+									CompleteEntry(entry, driveCounter);
+									return ValueTask.CompletedTask;
+								}
+								info = prefetchedSamples?.MediaInfo;
+							}
+							else if (Settings.UseNativeFfmpegBinding) {
+								// In-process decode: crash breadcrumbs like the sampling itself (#861).
+								ScanCrashJournal.Begin(ScanCrashJournal.PhaseSampling, entry.Path);
+								try {
+									probeDecoder = FfmpegEngine.OpenNativeForProbe(entry.Path, Settings.ExtendedFFToolsLogging, out info);
+								}
+								finally {
+									ScanCrashJournal.End();
+								}
+							}
+							info ??= FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
 							if (info == null) {
 								entry.invalid = true;
 								entry.Flags.Set(EntryFlags.MetadataError);
@@ -1171,7 +1211,7 @@ namespace VDF.Core {
 								if (!FfmpegEngine.GetGrayBytesFromVideo(entry, positionList, Settings.MaxSamplingDurationSeconds,
 										Settings.ExtendedFFToolsLogging,
 										onSampleComplete: (done) => ReportProgress(entryPath, samplingLabel, done, totalSamples),
-										embeddingSink: aiEmbeddingPipeline))
+										embeddingSink: aiEmbeddingPipeline, openDecoder: probeDecoder, prefetched: prefetchedSamples))
 									entry.invalid = true;
 							}
 							finally {
@@ -1255,6 +1295,9 @@ namespace VDF.Core {
 			finally {
 				driveProgressTracker = null;
 				LogExcludedSummary();
+				// One worker per parallel slot was useful while hashing; keep a couple for
+				// the later phases (partial-clip verification, thumbnails).
+				FfmpegEngine.DecodeWorkers?.TrimIdle(2);
 			}
 		}
 

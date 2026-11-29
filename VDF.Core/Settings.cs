@@ -30,6 +30,22 @@ namespace VDF.Core {
 		public bool ExcludeHardLinks;
 		public bool GeneratePreviewThumbnails;
 		public bool UseNativeFfmpegBinding;
+		/// <summary>
+		/// Decode the frames that are only compared (32x32 gray, AI input) without work that
+		/// cannot survive that downscale: no deblocking and no non-reference frames while
+		/// seeking to a sample position. About 1.6-2x faster on long-GOP H.264/HEVC; the
+		/// sampled bytes differ from a full decode by well under 1%. Display thumbnails always
+		/// get the full decode. Turn off to reproduce full-decode samples exactly.
+		/// </summary>
+		public bool FastAnalysisDecode = true;
+		/// <summary>
+		/// With <see cref="UseNativeFfmpegBinding"/>: run the native FFmpeg work in decode worker
+		/// processes instead of inside VDF, so a decoder crash on a broken file (#861/#863) ends
+		/// a worker and quarantines that file instead of taking VDF down. Workers are reused
+		/// across files, so it keeps the native binding's speed. Only takes effect in frontends
+		/// that can start workers (GUI, CLI, Web).
+		/// </summary>
+		public bool IsolateNativeDecoding = true;
 		public bool IncludeSubDirectories = true;
 		public bool IncludeImages = true;
 		public bool ExtendedFFToolsLogging;

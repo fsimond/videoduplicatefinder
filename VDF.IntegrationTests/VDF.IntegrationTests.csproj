@@ -25,6 +25,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\VDF.Core\VDF.Core.csproj" />
+    <!-- Built first so the decode worker tests can start vdf-cli as the worker process. -->
+    <ProjectReference Include="..\VDF.CLI\VDF.CLI.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\VDF.TestSupport\VDF.TestSupport.csproj" />
     <ProjectReference Include="..\VDF.Web\VDF.Web.csproj" />
   </ItemGroup>

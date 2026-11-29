@@ -1805,9 +1805,7 @@ Non-Windows setup:
 
 			// Apply the FFmpeg engine statics as well — PrepareSearch does this at scan
 			// start, but thumbnail-only flows never reach PrepareSearch.
-			VDF.Core.FFTools.FfmpegEngine.HardwareAccelerationMode = Scanner.Settings.HardwareAccelerationMode;
-			VDF.Core.FFTools.FfmpegEngine.CustomFFArguments = Scanner.Settings.CustomFFArguments;
-			VDF.Core.FFTools.FfmpegEngine.UseNativeBinding = Scanner.Settings.UseNativeFfmpegBinding;
+			VDF.Core.FFTools.FfmpegEngine.ApplyDecodeSettings(Scanner.Settings);
 		}
 
 		public ReactiveCommand<Unit, Unit> PauseScanCommand => ReactiveCommand.Create(() => {

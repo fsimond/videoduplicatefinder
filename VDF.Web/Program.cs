@@ -18,6 +18,11 @@ using Microsoft.AspNetCore.HttpOverrides;
 using VDF.Core;
 using VDF.Web.Services;
 
+// Decode worker mode (native FFmpeg work isolated from the server process): before the host starts.
+if (VDF.Core.FFTools.DecodeWorker.DecodeWorkerHost.TryRun(args, out int workerExitCode))
+	return workerExitCode;
+VDF.Core.FFTools.DecodeWorker.DecodeWorkerPool.UseCurrentExecutable();
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Reverse-proxy support: honor X-Forwarded-Proto so Secure-cookie handling knows
@@ -145,3 +150,4 @@ var ffmpegSetup = app.Services.GetRequiredService<FFmpegSetupService>();
 _ = ffmpegSetup.CheckAndSetupAsync();
 
 app.Run();
+return 0;

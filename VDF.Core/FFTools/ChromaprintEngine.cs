@@ -44,6 +44,14 @@ namespace VDF.Core.FFTools {
 		/// Returns an empty array when the file has no usable audio.
 		/// </summary>
 		internal static uint[]? ExtractFingerprint(string filePath, bool extendedLogging, CancellationToken ct = default, Action<double>? onProgress = null) {
+			// Isolated native decoding: a decode worker runs this method. A worker that crashed or
+			// hung on the file yields null like any failed extraction (the entry is flagged and
+			// not retried unless "Always retry failed sampling"); no worker: the FFmpeg process.
+			if (FfmpegEngine.DecodeWorkers is { } pool) {
+				uint[]? fingerprint = pool.ExtractAudioFingerprint(filePath, extendedLogging, ct, onProgress, out var outcome);
+				if (outcome != DecodeWorker.WorkerOutcome.Unavailable)
+					return fingerprint;
+			}
 			if (FfmpegEngine.UseNativeBinding) {
 				try {
 					return ExtractFingerprintNative(filePath, extendedLogging, ct, onProgress);
