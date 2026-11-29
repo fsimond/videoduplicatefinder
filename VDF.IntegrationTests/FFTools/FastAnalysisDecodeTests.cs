@@ -107,4 +107,72 @@ public sealed class FastAnalysisDecodeTests : IDisposable {
 		var fast = Sample(_clip!, native, fast: true, positions);
 		Assert.All(fast.Values, v => Assert.Equal(1024, v!.Length));
 	}
+
+	[SkippableTheory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task ChangingDecodeMode_ResamplesCachedVideoBeforeMatchingItsCopy(bool native) {
+		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
+		Skip.If(native && !_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		string? cli = DecodeWorkerTests.FindCli();
+		Skip.If(cli == null, "vdf-cli build not found next to the test project");
+
+		string root = Path.Combine(_fixture.TempDir, Guid.NewGuid().ToString("N"));
+		string media = Directory.CreateDirectory(Path.Combine(root, "media")).FullName;
+		string db = Directory.CreateDirectory(Path.Combine(root, "db")).FullName;
+		string original = Path.Combine(media, "original.mp4");
+
+		// With a fixed GOP and no B-pyramid, the bright frames at the midpoint
+		// are non-reference frames. Fast decoding returns the dark reference frame.
+		var ffmpeg = new ProcessStartInfo(FfmpegEngine.FFmpegPath);
+		foreach (string arg in new[] {
+			"-v", "error", "-f", "lavfi", "-i", "color=c=0x303030:s=160x120:r=25:d=4",
+			"-vf", "drawbox=x=0:y=0:w=iw:h=ih:c=0xe0e0e0:t=fill:enable='between(n,49,51)'",
+			"-c:v", "libx264", "-threads", "2", "-x264-params",
+			"keyint=100:min-keyint=100:scenecut=0:bframes=3:b-adapt=0:b-pyramid=none", original
+		})
+			ffmpeg.ArgumentList.Add(arg);
+		await RunAsync(ffmpeg);
+
+		await RunCliAsync("scan", "--fast-analysis-decode");
+		string copy = Path.Combine(media, "copy.mp4");
+		File.Copy(original, copy);
+		string result = await RunCliAsync("scan-and-compare", "--full-decode", "--include-non-existing");
+
+		Assert.Contains("Found 1 duplicate group(s), 2 total file(s).", result);
+		Assert.Contains(original, result);
+		Assert.Contains(copy, result);
+
+		Task<string> RunCliAsync(string command, params string[] extra) {
+			var start = new ProcessStartInfo(cli!);
+			foreach (string arg in new[] { command, "--include", media, "--db", db })
+				start.ArgumentList.Add(arg);
+			if (native)
+				start.ArgumentList.Add("--native-ffmpeg");
+			foreach (string arg in extra)
+				start.ArgumentList.Add(arg);
+			return RunAsync(start);
+		}
+	}
+
+	static async Task<string> RunAsync(ProcessStartInfo start) {
+		start.UseShellExecute = false;
+		start.CreateNoWindow = true;
+		start.RedirectStandardOutput = true;
+		start.RedirectStandardError = true;
+		using var process = Process.Start(start)!;
+		Task<string> output = process.StandardOutput.ReadToEndAsync();
+		Task<string> errors = process.StandardError.ReadToEndAsync();
+		using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+		try {
+			await process.WaitForExitAsync(timeout.Token);
+		}
+		catch (OperationCanceledException) {
+			if (!process.HasExited)
+				process.Kill(entireProcessTree: true);
+			throw;
+		}
+		Assert.True(process.ExitCode == 0, await errors);
+		return await output;
+	}
 }

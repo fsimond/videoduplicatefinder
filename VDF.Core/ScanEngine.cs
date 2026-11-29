@@ -834,7 +834,7 @@ namespace VDF.Core {
 
 		// Check if entry should be excluded from the scan for any reason
 		// Returns true if the entry is invalid (should be excluded)
-		internal bool InvalidEntry(FileEntry entry, out bool reportProgress, out string? reason) {
+		internal bool InvalidEntry(FileEntry entry, out bool reportProgress, out string? reason, bool resampleVideo = false) {
 			reportProgress = true;
 			reason = null;
 
@@ -861,7 +861,7 @@ namespace VDF.Core {
 				reason = "file has been manually excluded";
 				return true;
 			}
-			if (entry.Flags.Has(EntryFlags.TooDark)) {
+			if (entry.Flags.Has(EntryFlags.TooDark) && !(resampleVideo && File.Exists(entry.Path))) {
 				reason = "file is marked as too dark";
 				return true;
 			}
@@ -1022,6 +1022,7 @@ namespace VDF.Core {
 			try {
 				// per-file analysis reports its own sub-stages
 				InitProgress(DatabaseUtils.Database.Count, "");
+				VideoSamplingMode samplingMode = Settings.FastAnalysisDecode ? VideoSamplingMode.FastDecode : VideoSamplingMode.FullDecode;
 				// Only in-scope entries count toward a drive's done/total — out-of-scope ones
 				// are skipped in microseconds and would otherwise dilute the drive bars.
 				bool CountsTowardDriveProgress(FileEntry entry) =>
@@ -1036,7 +1037,8 @@ namespace VDF.Core {
 						return ValueTask.CompletedTask; // canceled while paused — the loop token ends the iteration
 
 					try {
-						entry.invalid = InvalidEntry(entry, out bool reportProgress, out string? invalidReason);
+						bool resampleVideo = !entry.IsImage && entry.SamplingMode != samplingMode;
+						entry.invalid = InvalidEntry(entry, out bool reportProgress, out string? invalidReason, resampleVideo);
 						if (entry.invalid && invalidReason != null)
 							LogExcludedFile(entry, invalidReason);
 
@@ -1072,7 +1074,8 @@ namespace VDF.Core {
 						if (entry.OsHash == null && IsInIncludeScope(entry))
 							entry.OsHash = OsHashUtils.TryCompute(entry.Path);
 
-						if (Settings.IncludeMissingFiles && entry.grayBytes?.Count > 0) {
+						if (Settings.IncludeMissingFiles && entry.grayBytes?.Count > 0 &&
+							(!resampleVideo || !File.Exists(entry.Path))) {
 							bool hasAllInformation = entry.IsImage && HasUsableCachedGray(entry, 0);
 							if (!entry.IsImage) {
 								hasAllInformation = true;
@@ -1125,6 +1128,9 @@ namespace VDF.Core {
 							CompleteEntry(entry, driveCounter);
 							return ValueTask.CompletedTask;
 						}
+
+						if (resampleVideo)
+							entry.ResetVideoSamples(samplingMode);
 
 						// Native binding: the probe opens the decoder the sampling below needs anyway
 						// and reads the media info from it, instead of an ffprobe process that opens
@@ -1792,6 +1798,11 @@ namespace VDF.Core {
 				bucket.Add(entry);
 			}
 
+			if (videoEntries.Any(e => e.SamplingMode == VideoSamplingMode.Unversioned))
+				Logger.Instance.Warn("Unversioned cached video samples are compared only with each other. Rescan available files to refresh their samples.");
+			else if (videoEntries.Select(e => e.SamplingMode).Distinct().Skip(1).Any())
+				Logger.Instance.Info("Cached video samples from different decode modes are compared separately. Rescan available files to use one mode.");
+
 			void MergeDuplicate(FileEntry entry, FileEntry compItem, float difference, DuplicateFlags flags) {
 				lock (duplicateDict) {
 					bool foundBase = duplicateDict.TryGetValue(entry.Path, out DuplicateItem? existingBase);
@@ -1887,6 +1898,8 @@ namespace VDF.Core {
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			void ComparePair(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong[]? flippedPHashes, double entryDurationSeconds, double entryToleranceSeconds) {
 				if (!entry.IsImage) {
+					if (entry.SamplingMode != compItem.SamplingMode)
+						return;
 					double compDurationSeconds = compItem.mediaInfo!.Duration.TotalSeconds;
 					double compToleranceSeconds = GetDurationToleranceSeconds(compDurationSeconds);
 					double allowedSeconds = Math.Min(entryToleranceSeconds, compToleranceSeconds);

@@ -88,6 +88,43 @@ public class UnionEmbeddingStoreTests : IDisposable {
 	}
 
 	[Fact]
+	public void SamplingMode_IsPersistedAndInvalidatesIncompatibleEmbeddings() {
+		var entry = Entry("modes.mp4");
+		entry.SamplingMode = VideoSamplingMode.FastDecode;
+		var store = new UnionEmbeddingStore();
+		store.Put(entry, 12.5, Embedding(1));
+		store.Save(keepOnly: null);
+
+		store = UnionEmbeddingStore.Load();
+		Assert.Equal(Embedding(1), store.GetEmbedding(entry, 12.5));
+		entry.SamplingMode = VideoSamplingMode.FullDecode;
+		Assert.False(store.HasEmbedding(entry, 12.5));
+		store.Put(entry, 20, Embedding(2));
+		Assert.False(store.HasEmbedding(entry, 12.5));
+		Assert.Equal(Embedding(2), store.GetEmbedding(entry, 20));
+	}
+
+	[Fact]
+	public void UnversionedSidecar_IsReadable_WithoutReusingOldVideoEmbeddingsAfterResampling() {
+		var entry = Entry("legacy.mp4");
+		byte[] embedding = Embedding(1);
+		using (var writer = new BinaryWriter(File.Create(UnionEmbeddingStore.StorePath))) {
+			writer.Write("VDFAI002"u8);
+			writer.Write(entry.Path);
+			writer.Write(entry.FileSize);
+			writer.Write(entry.DateModified.Ticks);
+			writer.Write(1);
+			writer.Write(12.5);
+			writer.Write(embedding);
+		}
+
+		var store = UnionEmbeddingStore.Load();
+		Assert.Equal(embedding, store.GetEmbedding(entry, 12.5));
+		entry.SamplingMode = VideoSamplingMode.FullDecode;
+		Assert.Null(store.GetEmbedding(entry, 12.5));
+	}
+
+	[Fact]
 	public void Save_PrunesOnlyPathsAbsentFromKeepSet() {
 		// Keep-set semantics: membership in the database, NOT file existence and NOT the
 		// current scan's include list — none of these test paths exist on disk, yet the

@@ -67,13 +67,21 @@ public class SharedOptionsApplyTests {
 	// ---- --full-decode ----
 
 	[Fact]
-	public void FastAnalysisDecode_DefaultsOn_AndFullDecodeTurnsItOff() {
+	public void FastAnalysisDecode_IsOptIn_AndFullDecodeOverridesIt() {
 		// Registered on both scan and compare (the partial-clip visual gate decodes during compare).
-		Assert.True(Apply(ScanCommand.Build()).FastAnalysisDecode);
-		Assert.True(Apply(CompareCommand.Build()).FastAnalysisDecode);
-		Assert.False(Apply(ScanCommand.Build(), "--full-decode").FastAnalysisDecode);
-		Assert.False(Apply(CompareCommand.Build(), "--full-decode").FastAnalysisDecode);
-		Assert.False(Apply(ScanAndCompareCommand.Build(), "--full-decode").FastAnalysisDecode);
+		Assert.False(Apply(ScanCommand.Build()).FastAnalysisDecode);
+		Assert.False(Apply(CompareCommand.Build()).FastAnalysisDecode);
+		Assert.True(Apply(ScanCommand.Build(), "--fast-analysis-decode").FastAnalysisDecode);
+		Assert.True(Apply(CompareCommand.Build(), "--fast-analysis-decode").FastAnalysisDecode);
+		Assert.False(Apply(ScanAndCompareCommand.Build(), "--fast-analysis-decode", "--full-decode").FastAnalysisDecode);
+		Assert.True(Apply(ScanCommand.Build(), "--full-decode", "false").FastAnalysisDecode);
+	}
+
+	[Fact]
+	public void FastAnalysisDecode_SettingIsKeptWhenNeitherFlagIsPassed() {
+		var settings = new Settings { FastAnalysisDecode = true };
+		SharedOptions.ApplyToSettings(settings, ScanCommand.Build().Parse([]));
+		Assert.True(settings.FastAnalysisDecode);
 	}
 
 	// ---- --in-process-native ----

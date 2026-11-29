@@ -62,4 +62,37 @@ public class MissingFileLookupTests : IDisposable {
 		Assert.Equal(entry, key);
 		Assert.Equal(entry.GetHashCode(), key.GetHashCode());
 	}
+
+	[Fact]
+	public void CachedComparison_OnlyGroupsVideosWithTheSameSamplingMode() {
+		var engine = new ScanEngine();
+		engine.EnsureThumbnailPositions();
+		var fast = CachedVideo("fast.mp4", VideoSamplingMode.FastDecode);
+		var full = CachedVideo("full.mp4", VideoSamplingMode.FullDecode);
+		var legacy = CachedVideo("legacy.mp4", VideoSamplingMode.Unversioned);
+		var secondLegacy = CachedVideo("legacy-copy.mp4", VideoSamplingMode.Unversioned);
+		FileEntry[] entries = [fast, full, legacy, secondLegacy];
+		try {
+			foreach (FileEntry video in entries)
+				DatabaseUtils.Database.Add(video);
+			engine.ScanForDuplicates();
+			Assert.Equal(2, engine.Duplicates.Count);
+			Assert.Contains(engine.Duplicates, d => d.Path == legacy.Path);
+			Assert.Contains(engine.Duplicates, d => d.Path == secondLegacy.Path);
+		}
+		finally {
+			foreach (FileEntry video in entries)
+				DatabaseUtils.Database.Remove(video);
+		}
+
+		FileEntry CachedVideo(string name, VideoSamplingMode mode) {
+			var video = new FileEntry {
+				_Path = Path.Combine(entry.Folder, name), Folder = entry.Folder, FileSize = 1,
+				mediaInfo = new MediaInfo { Duration = TimeSpan.FromSeconds(20) },
+				invalid = false, SamplingMode = mode,
+			};
+			video.grayBytes[video.GetGrayBytesIndex(engine.positionList[0])] = Enumerable.Repeat((byte)128, 1024).ToArray();
+			return video;
+		}
+	}
 }

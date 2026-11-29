@@ -26,22 +26,27 @@ namespace VDF.Core.AI {
 	/// the main scan database: at library scale the data is bulky, only needed while AI
 	/// matching is enabled, and fully recomputable — keeping it out of FileEntry means
 	/// non-AI users pay nothing for it and a database from any VDF version loads
-	/// unchanged. Records self-validate by file size + mtime, so an edited file simply
-	/// re-embeds. Thread-safe: parallel decode workers probe while the single embedding
-	/// worker writes.
+	/// unchanged. Records self-validate by file size, mtime and video sampling mode.
+	/// Parallel decode workers probe while the single embedding worker writes.
 	/// </summary>
 	sealed class UnionEmbeddingStore {
 		sealed class FileRecord {
-			public FileRecord(long fileSize, long mtimeUtcTicks) {
+			public FileRecord(long fileSize, long mtimeUtcTicks, VideoSamplingMode samplingMode) {
 				FileSize = fileSize;
 				MTimeUtcTicks = mtimeUtcTicks;
+				SamplingMode = samplingMode;
 			}
 			public readonly long FileSize;
 			public readonly long MTimeUtcTicks;
+			public readonly VideoSamplingMode SamplingMode;
 			public readonly ConcurrentDictionary<double, byte[]> Positions = new();
+
+			public bool Matches(FileEntry entry) =>
+				FileSize == entry.FileSize && MTimeUtcTicks == entry.DateModified.Ticks && SamplingMode == entry.SamplingMode;
 		}
 
-		static ReadOnlySpan<byte> Magic => "VDFAI002"u8;
+		static ReadOnlySpan<byte> Magic => "VDFAI003"u8;
+		static ReadOnlySpan<byte> UnversionedMagic => "VDFAI002"u8;
 		const int MaxSanePositionCount = 10_000;
 
 		readonly ConcurrentDictionary<string, FileRecord> records = new(
@@ -67,20 +72,17 @@ namespace VDF.Core.AI {
 				: null;
 
 		internal void Put(FileEntry entry, double positionKey, byte[] embedding) {
-			long size = entry.FileSize;
-			long mtime = entry.DateModified.Ticks;
 			FileRecord record = records.AddOrUpdate(entry.Path,
-				_ => new FileRecord(size, mtime),
-				(_, existing) => existing.FileSize == size && existing.MTimeUtcTicks == mtime
-					? existing
-					: new FileRecord(size, mtime)); // file changed since the record was written — start fresh
+				_ => NewRecord(),
+				(_, existing) => existing.Matches(entry) ? existing : NewRecord());
 			record.Positions[positionKey] = embedding;
 			dirty = true;
+
+			FileRecord NewRecord() => new(entry.FileSize, entry.DateModified.Ticks, entry.SamplingMode);
 		}
 
 		FileRecord? TryGetCurrent(FileEntry entry) =>
-			records.TryGetValue(entry.Path, out FileRecord? record) &&
-			record.FileSize == entry.FileSize && record.MTimeUtcTicks == entry.DateModified.Ticks
+			records.TryGetValue(entry.Path, out FileRecord? record) && record.Matches(entry)
 				? record
 				: null;
 
@@ -93,16 +95,19 @@ namespace VDF.Core.AI {
 				using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
 				using var reader = new BinaryReader(stream, Encoding.UTF8);
 				Span<byte> magic = stackalloc byte[Magic.Length];
-				if (reader.Read(magic) != Magic.Length || !magic.SequenceEqual(Magic))
+				stream.ReadExactly(magic);
+				bool unversioned = magic.SequenceEqual(UnversionedMagic);
+				if (!unversioned && !magic.SequenceEqual(Magic))
 					throw new IOException("bad magic");
 				while (stream.Position < stream.Length) {
 					string file = reader.ReadString();
 					long size = reader.ReadInt64();
 					long mtime = reader.ReadInt64();
+					VideoSamplingMode mode = unversioned ? VideoSamplingMode.Unversioned : (VideoSamplingMode)reader.ReadByte();
 					int positionCount = reader.ReadInt32();
 					if (positionCount < 0 || positionCount > MaxSanePositionCount)
 						throw new IOException("implausible record header");
-					var record = new FileRecord(size, mtime);
+					var record = new FileRecord(size, mtime, mode);
 					for (int i = 0; i < positionCount; i++) {
 						double key = reader.ReadDouble();
 						byte[] embedding = reader.ReadBytes(EmbeddingMath.Dimensions);
@@ -150,6 +155,7 @@ namespace VDF.Core.AI {
 							writer.Write(file);
 							writer.Write(record.FileSize);
 							writer.Write(record.MTimeUtcTicks);
+							writer.Write((byte)record.SamplingMode);
 							writer.Write(positions.Length);
 							foreach ((double key, byte[] embedding) in positions) {
 								if (embedding.Length != EmbeddingMath.Dimensions)
