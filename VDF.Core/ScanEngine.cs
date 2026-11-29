@@ -644,17 +644,22 @@ namespace VDF.Core {
 
 		/// <summary>
 		/// Whether an entry still needs an audio-fingerprint extraction pass.
-		/// Crash-quarantined entries (#861) carry AudioFingerprintError with a null
-		/// fingerprint; <paramref name="alwaysRetryFailedSampling"/> re-enables exactly
-		/// those, while completed failures stay blocked by their non-null (empty) fingerprint.
+		/// Failed entries carry AudioFingerprintError: crash-quarantined ones (#861) with a
+		/// null fingerprint, completed failures with an empty one. Both stay skipped unless
+		/// <paramref name="alwaysRetryFailedSampling"/> is on; the empty fingerprint alone
+		/// must not block that retry, or a failure could never be undone.
+		/// Files known to have no (or a silent) audio track are never retried.
 		/// </summary>
 		internal static bool NeedsAudioFingerprint(FileEntry entry, bool partialClipDetectionEnabled, bool alwaysRetryFailedSampling) =>
 			partialClipDetectionEnabled &&
 			!entry.IsImage &&
 			!entry.Flags.Has(EntryFlags.NoAudioTrack) &&
-			(!entry.Flags.Has(EntryFlags.AudioFingerprintError) || alwaysRetryFailedSampling) &&
 			!entry.Flags.Has(EntryFlags.SilentAudioTrack) &&
-			entry.AudioFingerprint == null;
+			(entry.Flags.Has(EntryFlags.AudioFingerprintError)
+				? alwaysRetryFailedSampling
+				// Empty with no flag explaining it: the error flag was cleared (e.g. in the
+				// database editor) without resetting the fingerprint, so extract again.
+				: entry.AudioFingerprint is not { Length: > 0 });
 
 		/// <summary>
 		/// Whether the partial-clip visual gate must not decode this pair. ThumbnailError marks
@@ -1309,7 +1314,19 @@ namespace VDF.Core {
 
 
 	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null) {
+		// The probe already lists the streams. Without an audio stream there is nothing to
+		// decode, and the FFmpeg process path would report such a file as a failed extraction
+		// (null), which "Always retry failed sampling" would then retry on every scan.
+		if (entry.mediaInfo?.Streams is { Length: > 0 } streams &&
+			!streams.Any(s => string.Equals(s.CodecType, "audio", StringComparison.OrdinalIgnoreCase))) {
+			entry.Flags.Set(EntryFlags.AudioFingerprintError, false);
+			entry.Flags.Set(EntryFlags.NoAudioTrack);
+			entry.AudioFingerprint = Array.Empty<uint>();
+			return;
+		}
 		uint[]? fp = FFTools.ChromaprintEngine.ExtractFingerprint(entry.Path, false, ct, onProgress);
+		if (fp != null)
+			entry.Flags.Set(EntryFlags.AudioFingerprintError, false); // a retry succeeded
 		if (fp == null && ct.IsCancellationRequested) {
 			// Stop/cancel mid-file is not a file error. Flagging here poisoned the entry
 			// permanently: both the AudioFingerprintError flag and the non-null empty
