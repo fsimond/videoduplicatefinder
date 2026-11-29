@@ -17,10 +17,15 @@
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 using MemoryPack;
 using VDF.Core.Utils;
 
 namespace VDF.Core {
+
+	// Persisted in the scan database and the sampled AI embedding cache. Add a new
+	// value if a future decoder policy changes which pixels or frame are sampled.
+	public enum VideoSamplingMode : byte { Unversioned, FullDecode, FastDecode }
 
 	[MemoryPackable(GenerateType.VersionTolerant)]
 	[DebuggerDisplay("{" + nameof(_Path) + ",nq}")]
@@ -97,6 +102,9 @@ namespace VDF.Core {
 		/// </summary>
 		[MemoryPackOrder(10)]
 		public string? OsHash;
+		// Order 11 belonged to the interim inline embeddings schema.
+		[MemoryPackInclude, MemoryPackOrder(12), JsonInclude]
+		internal VideoSamplingMode SamplingMode;
 		// Neural embeddings deliberately do NOT live on FileEntry: at library scale they
 		// would permanently bloat the main database and resident memory even for users who
 		// never enable AI matching. They are cached in the UnionEmbeddingStore sidecar
@@ -175,6 +183,16 @@ namespace VDF.Core {
 			Flags.Set(EntryFlags.ThumbnailError | EntryFlags.MetadataError | EntryFlags.TooDark |
 				EntryFlags.NoAudioTrack | EntryFlags.AudioFingerprintError | EntryFlags.SilentAudioTrack, false);
 			invalid = true;
+		}
+
+		internal void ResetVideoSamples(VideoSamplingMode mode) {
+			// A checkpoint must serialize the new mode and its samples together.
+			lock (this) {
+				grayBytes?.Clear();
+				PHashes?.Clear();
+				Flags.Set(EntryFlags.TooDark, false);
+				SamplingMode = mode;
+			}
 		}
 
 		public double GetGrayBytesIndex(float position) => mediaInfo!.Duration.TotalSeconds * position;

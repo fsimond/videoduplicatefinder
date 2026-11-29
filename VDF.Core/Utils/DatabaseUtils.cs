@@ -264,7 +264,8 @@ namespace VDF.Core.Utils {
 			foreach (FileEntry entry in wrapper.Entries.ToArray()) {
 				buffer.ResetWrittenCount();
 				try {
-					MemoryPackSerializer.Serialize(buffer, entry);
+					lock (entry)
+						MemoryPackSerializer.Serialize(buffer, entry);
 				}
 				catch (Exception) {
 					// A periodic checkpoint can catch an entry whose hash dictionary is

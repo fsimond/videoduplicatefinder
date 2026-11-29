@@ -49,7 +49,7 @@ public sealed class DecodeWorkerTests : IDisposable {
 	}
 
 	/// <summary>VDF.CLI/bin/&lt;configuration&gt;/net11.0/vdf-cli next to this test's own bin folder.</summary>
-	static string? FindCli() {
+	internal static string? FindCli() {
 		var testBin = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 		// <repo>/VDF.IntegrationTests/bin/<configuration>/<tfm>
 		DirectoryInfo? tfm = testBin, configuration = tfm.Parent, bin = configuration?.Parent, project = bin?.Parent, repo = project?.Parent;

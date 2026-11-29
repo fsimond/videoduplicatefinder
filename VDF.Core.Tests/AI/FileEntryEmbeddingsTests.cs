@@ -71,14 +71,13 @@ public partial class FileEntryEmbeddingsTests {
 		Assert.Equal(1234, restored.FileSize);
 		Assert.Equal("abc123", restored.OsHash);
 		Assert.Equal(new uint[] { 1, 2, 3 }, restored.AudioFingerprint);
+		Assert.Equal(VideoSamplingMode.Unversioned, restored.SamplingMode);
 	}
 
 	[Fact]
 	public void CurrentSchema_RoundTripsAndLoadsIntoEmbeddingsBuild() {
-		// The reverse direction: a database written by the current schema is a valid
-		// prefix of the interim embeddings schema (its Embeddings member is simply
-		// missing), and of course round-trips through itself.
-		var entry = new FileEntry { Folder = @"D:\media" };
+		// The current schema leaves the interim Embeddings slot empty.
+		var entry = new FileEntry { Folder = @"D:\media", SamplingMode = VideoSamplingMode.FastDecode };
 		entry.Path = @"D:\media\old.mp4";
 		entry.grayBytes[12.5] = new byte[] { 1, 2, 3 };
 
@@ -87,6 +86,7 @@ public partial class FileEntryEmbeddingsTests {
 		FileEntry? roundTripped = MemoryPackSerializer.Deserialize<FileEntry>(payload);
 		Assert.NotNull(roundTripped);
 		Assert.Equal(new byte[] { 1, 2, 3 }, roundTripped!.grayBytes[12.5]);
+		Assert.Equal(VideoSamplingMode.FastDecode, roundTripped.SamplingMode);
 
 		FileEntryWithEmbeddingsMember? asEmbeddingsBuild =
 			MemoryPackSerializer.Deserialize<FileEntryWithEmbeddingsMember>(payload);

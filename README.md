@@ -177,6 +177,7 @@ vdf-cli scan-and-compare \
 | `--parallelism <n>` | Parallel hashing threads | 1 |
 | `--include-images` | Also scan image files | off |
 | `--use-phash` | Use perceptual hashing | off |
+| `--fast-analysis-decode` | Skip deblocking and non-reference frames when sampling video for comparison | off |
 | `--partial-clip-detection` | Enable partial clip detection (audio fingerprinting) | off |
 | `--partial-clip-min-ratio <n>` | Min clip/source duration ratio (0.0–1.0) | 0.10 |
 | `--partial-clip-similarity <n>` | Min audio fingerprint similarity (0.0–1.0) | 0.80 |
@@ -187,6 +188,11 @@ vdf-cli scan-and-compare \
 | `--format json\|text\|csv` | Output format | text |
 | `--output <file>` | Write results to file instead of stdout | stdout |
 | `--settings <file>` | Load full settings from a JSON file | — |
+
+Run a full scan after upgrading from an older video sample cache or changing decode modes.
+Eligible videos that are available are resampled automatically. Compare-only runs and offline videos use
+cached samples, and videos are compared only within the same sampling mode. Caches from
+before the mode was recorded are treated as a separate group of samples.
 
 #### Auto-mark and delete duplicates
 ```bash

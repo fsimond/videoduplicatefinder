@@ -49,7 +49,7 @@ namespace VDF.Core.FFTools {
 		/// <see cref="FFmpegNative.VideoStreamDecoder"/>). Display thumbnails always get the full
 		/// decode. Internal switch, kept for A/B measurements and as an escape hatch.
 		/// </summary>
-		internal static bool FastAnalysisDecode = true;
+		internal static bool FastAnalysisDecode;
 
 		/// <summary>
 		/// The FFmpeg-process counterpart of the native analysis decode, as input (decoder)
