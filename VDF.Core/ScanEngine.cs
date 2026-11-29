@@ -484,6 +484,7 @@ namespace VDF.Core {
 			FfmpegEngine.HardwareAccelerationMode = Settings.HardwareAccelerationMode;
 			FfmpegEngine.CustomFFArguments = Settings.CustomFFArguments;
 			FfmpegEngine.UseNativeBinding = Settings.UseNativeFfmpegBinding;
+			FfmpegEngine.FastAnalysisDecode = Settings.FastAnalysisDecode;
 			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 			DatabaseUtils.InvalidateDatabaseFolder();
 			ScanCrashJournal.Initialize(DatabaseUtils.GetDatabaseFolderPath());
@@ -563,6 +564,8 @@ namespace VDF.Core {
 			// union pass only reads cached embeddings at compare time and needs nothing.
 			if (Settings.EnableAiPartialDetection)
 				AI.AiComponents.EnsureReady();
+			// The partial-clip visual gate decodes frames during compare-only runs too.
+			FfmpegEngine.FastAnalysisDecode = Settings.FastAnalysisDecode;
 			if (positionList.Count == 0) {
 				// Fresh process running compare-only (CLI 'compare' on an existing database):
 				// the list is built during PrepareSearch, which never ran here (issue #790).
@@ -1117,9 +1120,24 @@ namespace VDF.Core {
 							return ValueTask.CompletedTask;
 						}
 
+						// Native binding: the probe opens the decoder the sampling below needs anyway
+						// and reads the media info from it, instead of an ffprobe process that opens
+						// and analyses the file a second time. Ownership passes to the sampler.
+						FFTools.FFmpegNative.VideoStreamDecoder? probeDecoder = null;
 						if (entry.mediaInfo == null && !entry.IsImage) {
 							ReportProgress(entry.Path, T("Scan.Stage.Probing"));
-							MediaInfo? info = FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
+							MediaInfo? info = null;
+							if (Settings.UseNativeFfmpegBinding) {
+								// In-process decode: crash breadcrumbs like the sampling itself (#861).
+								ScanCrashJournal.Begin(ScanCrashJournal.PhaseSampling, entry.Path);
+								try {
+									probeDecoder = FfmpegEngine.OpenNativeForProbe(entry.Path, Settings.ExtendedFFToolsLogging, out info);
+								}
+								finally {
+									ScanCrashJournal.End();
+								}
+							}
+							info ??= FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
 							if (info == null) {
 								entry.invalid = true;
 								entry.Flags.Set(EntryFlags.MetadataError);
@@ -1171,7 +1189,7 @@ namespace VDF.Core {
 								if (!FfmpegEngine.GetGrayBytesFromVideo(entry, positionList, Settings.MaxSamplingDurationSeconds,
 										Settings.ExtendedFFToolsLogging,
 										onSampleComplete: (done) => ReportProgress(entryPath, samplingLabel, done, totalSamples),
-										embeddingSink: aiEmbeddingPipeline))
+										embeddingSink: aiEmbeddingPipeline, openDecoder: probeDecoder))
 									entry.invalid = true;
 							}
 							finally {

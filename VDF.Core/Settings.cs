@@ -30,6 +30,14 @@ namespace VDF.Core {
 		public bool ExcludeHardLinks;
 		public bool GeneratePreviewThumbnails;
 		public bool UseNativeFfmpegBinding;
+		/// <summary>
+		/// Decode the frames that are only compared (32x32 gray, AI input) without work that
+		/// cannot survive that downscale: no deblocking and no non-reference frames while
+		/// seeking to a sample position. About 1.6-2x faster on long-GOP H.264/HEVC; the
+		/// sampled bytes differ from a full decode by well under 1%. Display thumbnails always
+		/// get the full decode. Turn off to reproduce full-decode samples exactly.
+		/// </summary>
+		public bool FastAnalysisDecode = true;
 		public bool IncludeSubDirectories = true;
 		public bool IncludeImages = true;
 		public bool ExtendedFFToolsLogging;

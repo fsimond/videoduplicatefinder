@@ -224,36 +224,43 @@ namespace VDF.Core.FFTools {
 			//The fallback also belongs on the video stream, not on whatever stream happens to
 			//come first: in an audio-first container that was the audio track.
 			if (info.Streams.Length > 0 && format.ContainsKey("bit_rate") &&
-				long.TryParse((string)format["bit_rate"], out var formatBitrate)) {
-				bool anyVideoStream = false;
-				bool anyVideoBitRate = false;
-				for (int i = 0; i < info.Streams.Length; i++) {
-					if (info.Streams[i].CodecType?.Equals("video", StringComparison.OrdinalIgnoreCase) != true)
-						continue;
-					anyVideoStream = true;
-					if (info.Streams[i].BitRate > 0)
-						anyVideoBitRate = true;
-				}
-				if (anyVideoStream) {
-					if (!anyVideoBitRate)
-						foreach (var stream in info.Streams)
-							if (stream.CodecType?.Equals("video", StringComparison.OrdinalIgnoreCase) == true)
-								stream.BitRate = formatBitrate;
-				}
-				else if (!foundBitRate) {
-					//No video stream: an audio-only file's only stream is the whole file.
-					info.Streams[0].BitRate = formatBitrate;
-				}
-			}
+				long.TryParse((string)format["bit_rate"], out var formatBitrate))
+				ApplyFormatBitRateFallback(info, formatBitrate, foundBitRate);
 
 			return info;
+		}
+
+		/// <summary>
+		/// Gives the container bit rate to the video stream(s) when none carries its own, or to
+		/// the only stream of an audio-only file. Shared with the native media info reader.
+		/// </summary>
+		internal static void ApplyFormatBitRateFallback(MediaInfo info, long formatBitrate, bool foundBitRate) {
+			bool anyVideoStream = false;
+			bool anyVideoBitRate = false;
+			for (int i = 0; i < info.Streams.Length; i++) {
+				if (info.Streams[i].CodecType?.Equals("video", StringComparison.OrdinalIgnoreCase) != true)
+					continue;
+				anyVideoStream = true;
+				if (info.Streams[i].BitRate > 0)
+					anyVideoBitRate = true;
+			}
+			if (anyVideoStream) {
+				if (!anyVideoBitRate)
+					foreach (var stream in info.Streams)
+						if (stream.CodecType?.Equals("video", StringComparison.OrdinalIgnoreCase) == true)
+							stream.BitRate = formatBitrate;
+			}
+			else if (!foundBitRate) {
+				//No video stream: an audio-only file's only stream is the whole file.
+				info.Streams[0].BitRate = formatBitrate;
+			}
 		}
 		/// <summary>Lower-case tag without padding; "und" (ISO 639 "undetermined") counts as no tag.</summary>
 		internal static string NormalizeLanguageTag(string tag) {
 			tag = tag.Trim().ToLowerInvariant();
 			return tag == "und" ? string.Empty : tag;
 		}
-		static string ComputeHdrFormat(string? colorTransfer, string? sideDataTypes) {
+		internal static string ComputeHdrFormat(string? colorTransfer, string? sideDataTypes) {
 			if (string.IsNullOrEmpty(colorTransfer)) return string.Empty;
 			if (colorTransfer.Equals("arib-std-b67", StringComparison.OrdinalIgnoreCase)) return "HLG";
 			if (colorTransfer.Equals("smpte2084", StringComparison.OrdinalIgnoreCase)) {

@@ -64,6 +64,18 @@ public class SharedOptionsApplyTests {
 		Assert.Equal(expected, Apply(ScanCommand.Build(), "--phash-sample-ratio", value).PHashRequiredMatchingSampleRatio, 3);
 	}
 
+	// ---- --full-decode ----
+
+	[Fact]
+	public void FastAnalysisDecode_DefaultsOn_AndFullDecodeTurnsItOff() {
+		// Registered on both scan and compare (the partial-clip visual gate decodes during compare).
+		Assert.True(Apply(ScanCommand.Build()).FastAnalysisDecode);
+		Assert.True(Apply(CompareCommand.Build()).FastAnalysisDecode);
+		Assert.False(Apply(ScanCommand.Build(), "--full-decode").FastAnalysisDecode);
+		Assert.False(Apply(CompareCommand.Build(), "--full-decode").FastAnalysisDecode);
+		Assert.False(Apply(ScanAndCompareCommand.Build(), "--full-decode").FastAnalysisDecode);
+	}
+
 	// ---- --combined-matching (#842) ----
 
 	[Fact]
