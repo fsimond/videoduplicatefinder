@@ -65,8 +65,9 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			_pCodecContext = ffmpeg.avcodec_alloc_context3(codec);
 			if (_pCodecContext == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVCodecContext.");
+			// A reference to the process-wide device, not a new device per file (see HardwareDeviceCache).
 			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
-				ffmpeg.av_hwdevice_ctx_create(&_pCodecContext->hw_device_ctx, HWDeviceType, null, null, 0).ThrowExceptionIfError();
+				_pCodecContext->hw_device_ctx = HardwareDeviceCache.GetReference(HWDeviceType);
 			ffmpeg.avcodec_parameters_to_context(_pCodecContext, _pFormatContext->streams[_streamIndex]->codecpar).ThrowExceptionIfError();
 			ffmpeg.avcodec_open2(_pCodecContext, codec, null).ThrowExceptionIfError();
 
