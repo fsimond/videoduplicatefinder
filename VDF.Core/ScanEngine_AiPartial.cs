@@ -54,14 +54,10 @@ namespace VDF.Core {
 			// finished counters on screen made that read as a hang (#865, same lesson as #831).
 			InitProgress(1, T("Scan.Stage.AiPrepare"));
 
-			var alreadyGrouped = BuildAlreadyGroupedPathSet();
-
-			var videos = DatabaseUtils.Database
+			// Videos earlier passes grouped stay available as sources, see SelectPartialCandidates.
+			var (videos, existingGroups) = SelectPartialCandidates(DatabaseUtils.Database
 				.Where(e => !e.invalid && !e.IsImage &&
-						(e.mediaInfo?.Duration.TotalSeconds ?? 0) >= 3 &&
-						!alreadyGrouped.Contains(e.Path))
-				.OrderByDescending(e => e.mediaInfo!.Duration)
-				.ToList();
+						(e.mediaInfo?.Duration.TotalSeconds ?? 0) >= 3));
 
 			if (videos.Count < 2) {
 				Logger.Instance.Info("AI partial detection: fewer than 2 eligible videos, skipping.");
@@ -259,7 +255,7 @@ namespace VDF.Core {
 					signatures[i] = ComputeDenseSignatures(record);
 			InitProgress(Math.Max(videos.Count - 1, 1), T("Scan.Stage.AiPartialCompare"));
 			(var matches, long pairsChecked) = CollectPartialMatchCandidates(videos,
-				pairPrefilter: (i, j) => dense[i] != null && dense[j] != null,
+				pairPrefilter: (i, j) => !existingGroups.ContainsKey(j) && dense[i] != null && dense[j] != null,
 				tryMatchPair: (i, j) =>
 					TryMatchDenseFrames(dense[i]!, dense[j]!, signatures[i]!, signatures[j]!, hitThreshold, hammingBound, out float sim, out int offsetSec)
 						? (sim, offsetSec)
@@ -268,7 +264,7 @@ namespace VDF.Core {
 				return;
 
 			var assignments = AssignPartialClipGroups(matches);
-			EmitPartialClipAssignments(videos, assignments, DuplicateFlags.PartialClip | DuplicateFlags.AiMatched,
+			EmitPartialClipAssignments(videos, assignments, existingGroups, DuplicateFlags.PartialClip | DuplicateFlags.AiMatched,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
 					$"[AI-Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (hit threshold {Settings.AiPartialHitPercent:F0}%)"));
 			Logger.Instance.Info($"AI partial detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");

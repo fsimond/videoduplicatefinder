@@ -644,17 +644,22 @@ namespace VDF.Core {
 
 		/// <summary>
 		/// Whether an entry still needs an audio-fingerprint extraction pass.
-		/// Crash-quarantined entries (#861) carry AudioFingerprintError with a null
-		/// fingerprint; <paramref name="alwaysRetryFailedSampling"/> re-enables exactly
-		/// those, while completed failures stay blocked by their non-null (empty) fingerprint.
+		/// Failed entries carry AudioFingerprintError: crash-quarantined ones (#861) with a
+		/// null fingerprint, completed failures with an empty one. Both stay skipped unless
+		/// <paramref name="alwaysRetryFailedSampling"/> is on; the empty fingerprint alone
+		/// must not block that retry, or a failure could never be undone.
+		/// Files known to have no (or a silent) audio track are never retried.
 		/// </summary>
 		internal static bool NeedsAudioFingerprint(FileEntry entry, bool partialClipDetectionEnabled, bool alwaysRetryFailedSampling) =>
 			partialClipDetectionEnabled &&
 			!entry.IsImage &&
 			!entry.Flags.Has(EntryFlags.NoAudioTrack) &&
-			(!entry.Flags.Has(EntryFlags.AudioFingerprintError) || alwaysRetryFailedSampling) &&
 			!entry.Flags.Has(EntryFlags.SilentAudioTrack) &&
-			entry.AudioFingerprint == null;
+			(entry.Flags.Has(EntryFlags.AudioFingerprintError)
+				? alwaysRetryFailedSampling
+				// Empty with no flag explaining it: the error flag was cleared (e.g. in the
+				// database editor) without resetting the fingerprint, so extract again.
+				: entry.AudioFingerprint is not { Length: > 0 });
 
 		/// <summary>
 		/// Whether the partial-clip visual gate must not decode this pair. ThumbnailError marks
@@ -1309,7 +1314,19 @@ namespace VDF.Core {
 
 
 	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null) {
+		// The probe already lists the streams. Without an audio stream there is nothing to
+		// decode, and the FFmpeg process path would report such a file as a failed extraction
+		// (null), which "Always retry failed sampling" would then retry on every scan.
+		if (entry.mediaInfo?.Streams is { Length: > 0 } streams &&
+			!streams.Any(s => string.Equals(s.CodecType, "audio", StringComparison.OrdinalIgnoreCase))) {
+			entry.Flags.Set(EntryFlags.AudioFingerprintError, false);
+			entry.Flags.Set(EntryFlags.NoAudioTrack);
+			entry.AudioFingerprint = Array.Empty<uint>();
+			return;
+		}
 		uint[]? fp = FFTools.ChromaprintEngine.ExtractFingerprint(entry.Path, false, ct, onProgress);
+		if (fp != null)
+			entry.Flags.Set(EntryFlags.AudioFingerprintError, false); // a retry succeeded
 		if (fp == null && ct.IsCancellationRequested) {
 			// Stop/cancel mid-file is not a file error. Flagging here poisoned the entry
 			// permanently: both the AudioFingerprintError flag and the non-null empty
@@ -2114,15 +2131,11 @@ namespace VDF.Core {
 			// Exclude silent/all-zero fingerprints: they Hamming-match any other silent track
 			// at 100% and produce meaningless partial-clip groups. Older scan databases written
 			// before this check may still contain all-zero fingerprints, so filter at read time.
-			var alreadyGrouped = BuildAlreadyGroupedPathSet();
-			var videos = DatabaseUtils.Database
+			var (videos, existingGroups) = SelectPartialCandidates(DatabaseUtils.Database
 				.Where(e => !e.invalid && !e.IsImage &&
 						!e.Flags.Has(EntryFlags.SilentAudioTrack) &&
 						e.AudioFingerprint != null && e.AudioFingerprint.Length >= 2 &&
-						!IsSilentFingerprint(e.AudioFingerprint) &&
-						!alreadyGrouped.Contains(e.Path))
-				.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
-				.ToList();
+						!IsSilentFingerprint(e.AudioFingerprint)));
 
 			if (videos.Count < 2) {
 				Logger.Instance.Info("Partial clip detection: fewer than 2 eligible videos, skipping.");
@@ -2136,6 +2149,8 @@ namespace VDF.Core {
 
 			(var matches, long pairsChecked) = CollectPartialMatchCandidates(videos,
 				pairPrefilter: (i, j) => {
+					if (existingGroups.ContainsKey(j))
+						return false; // grouped videos are sources only
 					if ((videos[j].mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds < 1.0)
 						return false;
 					// Fingerprint block sanity (each block ≈ 1 second)
@@ -2161,17 +2176,58 @@ namespace VDF.Core {
 					})
 				: AssignPartialClipGroups(matches);
 
-			EmitPartialClipAssignments(videos, assignments, DuplicateFlags.PartialClip,
+			EmitPartialClipAssignments(videos, assignments, existingGroups, DuplicateFlags.PartialClip,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
 					$"[Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)"));
 
 			Logger.Instance.Info($"Partial clip detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
 		}
 
-		/// <summary>Paths already covered by earlier passes' duplicate groups.</summary>
-		HashSet<string> BuildAlreadyGroupedPathSet() =>
-			new(Duplicates.Select(d => d.Path),
-				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+		/// <summary>
+		/// The candidate list of a partial pass, sorted by duration descending, plus the index of
+		/// every candidate an earlier pass already grouped, mapped to that group.
+		/// Grouped videos stay out as clips, but keep serving as sources: skipping them entirely
+		/// made a clip disappear as soon as a full copy of its source was added. A clip found
+		/// that way joins the existing group. With no folder rule one member per group (the
+		/// longest, path order on ties) is enough, since its full copies match the same clips;
+		/// the folder gate runs per pair, so with a folder rule every member stays a candidate.
+		/// </summary>
+		(List<FileEntry> Videos, Dictionary<int, Guid> ExistingGroups) SelectPartialCandidates(IEnumerable<FileEntry> usable) {
+			StringComparer pathComparer = CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+			var groupOf = new Dictionary<string, Guid>(pathComparer);
+			foreach (DuplicateItem d in Duplicates)
+				groupOf.TryAdd(d.Path, d.GroupId);
+
+			var candidates = new List<FileEntry>();
+			var membersByGroup = new Dictionary<Guid, List<FileEntry>>();
+			foreach (FileEntry e in usable) {
+				if (!groupOf.TryGetValue(e.Path, out Guid group))
+					candidates.Add(e);
+				else if (membersByGroup.TryGetValue(group, out var members))
+					members.Add(e);
+				else
+					membersByGroup[group] = new List<FileEntry> { e };
+			}
+
+			bool everyMember = Settings.FolderMatchMode != FolderMatchMode.None;
+			var sourceGroup = new Dictionary<FileEntry, Guid>(ReferenceEqualityComparer.Instance);
+			foreach (var (group, members) in membersByGroup) {
+				var ordered = members
+					.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
+					.ThenBy(e => e.Path, StringComparer.Ordinal);
+				foreach (FileEntry member in everyMember ? ordered : ordered.Take(1)) {
+					candidates.Add(member);
+					sourceGroup[member] = group;
+				}
+			}
+
+			var videos = candidates.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero).ToList();
+			var existingGroups = new Dictionary<int, Guid>();
+			for (int i = 0; i < videos.Count; i++)
+				if (sourceGroup.TryGetValue(videos[i], out Guid group))
+					existingGroups[i] = group;
+			return (videos, existingGroups);
+		}
 
 		/// <summary>
 		/// The candidate pair loop both partial passes (audio fingerprint and visual/AI)
@@ -2229,22 +2285,28 @@ namespace VDF.Core {
 		/// <summary>
 		/// Adds the verified clip→source assignments to <see cref="Duplicates"/>: one
 		/// shared group per source (added once, difference 0) plus each clip flagged
-		/// with <paramref name="clipFlags"/> and its matched offset.
+		/// with <paramref name="clipFlags"/> and its matched offset. A source an earlier pass
+		/// already grouped (<paramref name="existingGroups"/>) is not added again; its clips
+		/// join that group.
 		/// </summary>
 		void EmitPartialClipAssignments(
 			List<FileEntry> videos,
 			List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)> assignments,
+			IReadOnlyDictionary<int, Guid> existingGroups,
 			DuplicateFlags clipFlags,
 			Action<FileEntry, FileEntry, float, int> logMatch) {
 			var addedSources = new HashSet<int>();
-			foreach (var (si, ci, sim, offsetSec, groupId) in assignments) {
+			foreach (var (si, ci, sim, offsetSec, assignedGroupId) in assignments) {
 				FileEntry source = videos[si];
 				FileEntry clip = videos[ci];
 
 				if (Settings.ExtendedFFToolsLogging)
 					logMatch(source, clip, sim, offsetSec);
 
-				if (addedSources.Add(si))
+				Guid groupId = assignedGroupId;
+				if (existingGroups.TryGetValue(si, out Guid existingGroup))
+					groupId = existingGroup;
+				else if (addedSources.Add(si))
 					Duplicates.Add(new DuplicateItem(source, 0f, groupId, DuplicateFlags.None));
 
 				Duplicates.Add(new DuplicateItem(clip, 1f - sim, groupId, clipFlags) {
@@ -2382,9 +2444,10 @@ namespace VDF.Core {
 		/// <summary>
 		/// On-demand visual check for a partial-clip candidate. Decodes 1-3 frames from the
 		/// clip and the source at the matched audio offset and compares them. Returns true
-		/// when the average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>,
-		/// or when no frames could be sampled (in which case audio alone decides). Uses pHash
-		/// when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
+		/// when the average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>;
+		/// false when no frame pair could be decoded, since nothing confirmed the match. Uses
+		/// pHash when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
+		/// Files whose decoding is blocked never get here (see <see cref="RunPartialClipVisualGate"/>).
 		/// </summary>
 		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, int offsetSec, out float visualSim) {
 			visualSim = 0f;
@@ -2400,8 +2463,6 @@ namespace VDF.Core {
 
 			bool useP = Settings.UsePHashing;
 			double threshold = Settings.PartialClipVisualThreshold;
-			int comparisons = 0;
-			float simSum = 0f;
 
 			// Collect the usable sample times first so each file is decoded in a single
 			// batched session instead of one decoder open per frame.
@@ -2418,13 +2479,27 @@ namespace VDF.Core {
 			byte[]?[] clipFrames = FfmpegEngine.GetGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging);
 			ScanCrashJournal.End();
 
-			for (int i = 0; i < srcSampleTimes.Count; i++) {
+			return ScorePartialClipFrames(srcFrames, clipFrames, useP, threshold, out visualSim);
+		}
+
+		/// <summary>
+		/// Compares the frames the visual gate decoded, pair by pair, and passes when their average
+		/// similarity meets <paramref name="threshold"/>. Pairs with a missing frame are skipped.
+		/// When no pair could be compared at all, the match is not confirmed: this used to return
+		/// true ("audio alone decides"), so a pair whose frames all failed to decode was reported
+		/// as visually confirmed. Same rule as an audio match with no video to compare (#908).
+		/// </summary>
+		internal static bool ScorePartialClipFrames(byte[]?[] srcFrames, byte[]?[] clipFrames, bool usePHash, double threshold, out float visualSim) {
+			visualSim = 0f;
+			int comparisons = 0;
+			float simSum = 0f;
+			for (int i = 0; i < Math.Min(srcFrames.Length, clipFrames.Length); i++) {
 				byte[]? srcFrame = srcFrames[i];
 				byte[]? clipFrame = clipFrames[i];
 				if (srcFrame == null || clipFrame == null) continue;
 
 				float pairSim;
-				if (useP) {
+				if (usePHash) {
 					ulong hSrc = pHash.PerceptualHash.ComputePHashFromGray32x32(srcFrame);
 					ulong hClip = pHash.PerceptualHash.ComputePHashFromGray32x32(clipFrame);
 					pHash.PHashCompare.IsDuplicateByPercent(hSrc, hClip, out pairSim, threshold, strict: true);
@@ -2437,7 +2512,7 @@ namespace VDF.Core {
 				comparisons++;
 			}
 
-			if (comparisons == 0) return true;
+			if (comparisons == 0) return false;
 			visualSim = simSum / comparisons;
 			return visualSim >= threshold;
 		}
@@ -2481,28 +2556,54 @@ namespace VDF.Core {
 			int lenL = longer.Length;
 			int maxOffset = lenL - lenS;
 			int totalBitsCapacity = lenS * 32;
+			if (lenS == 0)
+				return (0f, 0);
 
-			float bestSim = 0f;
+			// The bit budget comes from the same float expression the result is reported in,
+			// so a pair the caller's "similarity >= threshold" check accepts is never cut off
+			// early. Deriving it as (int)((1 - minSim) * capacity) truncated 31.99 to 31 bits
+			// at 80% on a 160-bit fingerprint and rejected the exact-threshold match.
+			int thresholdBits = MaxDifferingBits(minSim, totalBitsCapacity);
+			int bestBits = int.MaxValue;
 			int bestOffset = 0;
 
 			for (int offset = 0; offset <= maxOffset; offset++) {
-				// The maximum number of differing bits we can tolerate and still
-				// beat the current best (or the caller's minimum threshold).
-				int maxAllowedBits = (int)((1f - Math.Max(bestSim, minSim)) * totalBitsCapacity);
+				// Only strictly fewer differing bits can beat the current best, which keeps
+				// the earliest offset on ties.
+				int maxAllowedBits = Math.Min(thresholdBits, bestBits - 1);
+				if (maxAllowedBits < 0)
+					break; // nothing left can qualify (or the best is already a perfect match)
 
 				int totalBits = HammingDistance(shorter, longer, offset, lenS, maxAllowedBits);
 
 				if (totalBits > maxAllowedBits)
 					continue; // early exit triggered inside HammingDistance
 
-				float sim = 1f - (float)totalBits / totalBitsCapacity;
-				if (sim > bestSim) {
-					bestSim = sim;
-					bestOffset = offset;
-				}
+				bestBits = totalBits;
+				bestOffset = offset;
 			}
 
-			return (bestSim, bestOffset);
+			return bestBits == int.MaxValue
+				? (0f, 0)
+				: (HammingSimilarity(bestBits, totalBitsCapacity), bestOffset);
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static float HammingSimilarity(int differingBits, int capacity) => 1f - (float)differingBits / capacity;
+
+		/// <summary>
+		/// The largest number of differing bits whose <see cref="HammingSimilarity"/> still meets
+		/// <paramref name="minSim"/>; -1 when not even an identical window does.
+		/// </summary>
+		internal static int MaxDifferingBits(float minSim, int capacity) {
+			if (minSim <= 0f)
+				return capacity;
+			int bits = Math.Clamp((int)((1d - minSim) * capacity), 0, capacity);
+			while (bits < capacity && HammingSimilarity(bits + 1, capacity) >= minSim)
+				bits++;
+			while (bits >= 0 && HammingSimilarity(bits, capacity) < minSim)
+				bits--;
+			return bits;
 		}
 
 		/// <summary>

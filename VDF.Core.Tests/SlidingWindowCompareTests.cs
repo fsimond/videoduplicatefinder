@@ -144,4 +144,70 @@ public class SlidingWindowCompareTests {
 		Assert.True(similarity > 0.99f);
 		Assert.True(similarity < 1.0f);
 	}
+
+	/// <summary>A copy of <paramref name="source"/> with exactly <paramref name="bits"/> bits flipped, spread over the blocks.</summary>
+	static uint[] WithFlippedBits(uint[] source, int bits) {
+		uint[] copy = (uint[])source.Clone();
+		for (int k = 0; k < bits; k++)
+			copy[k % copy.Length] ^= 1u << (k / copy.Length);
+		return copy;
+	}
+
+	/// <summary>
+	/// A window differing in exactly the number of bits the threshold allows must be reported,
+	/// and must pass the caller's own "similarity >= threshold" check. At 80% on a 5-block
+	/// (160-bit) fingerprint that is 32 bits: the old early-exit budget allowed only 31.
+	/// </summary>
+	[Theory]
+	[InlineData(5, 0.80f)]
+	[InlineData(10, 0.80f)]
+	[InlineData(37, 0.80f)]
+	[InlineData(180, 0.80f)]
+	[InlineData(7, 0.85f)]
+	[InlineData(64, 0.90f)]
+	[InlineData(300, 0.95f)]
+	public void ExactThresholdMatch_IsReportedAndOneBitMoreIsNot(int blocks, float threshold) {
+		var rng = new Random(blocks);
+		uint[] clip = new uint[blocks];
+		for (int i = 0; i < blocks; i++)
+			clip[i] = (uint)rng.Next() | 1u;
+		uint[] longer = new uint[blocks + 6];
+		for (int i = 0; i < longer.Length; i++)
+			longer[i] = ~(uint)rng.Next();
+
+		int capacity = blocks * 32;
+		int allowed = ScanEngine.MaxDifferingBits(threshold, capacity);
+		Assert.True(1f - (float)allowed / capacity >= threshold);
+		Assert.True(1f - (float)(allowed + 1) / capacity < threshold);
+
+		Array.Copy(WithFlippedBits(clip, allowed), 0, longer, 3, blocks);
+		var (sim, offset) = ScanEngine.SlidingWindowCompare(clip, longer, threshold);
+		Assert.Equal(3, offset);
+		Assert.True(sim >= threshold, $"sim {sim} < threshold {threshold}");
+		Assert.Equal(1f - (float)allowed / capacity, sim);
+
+		Array.Copy(WithFlippedBits(clip, allowed + 1), 0, longer, 3, blocks);
+		var (simOver, _) = ScanEngine.SlidingWindowCompare(clip, longer, threshold);
+		Assert.True(simOver < threshold);
+	}
+
+	[Fact]
+	public void EightyPercentOnAFiveBlockFingerprint_Allows32Bits() {
+		Assert.Equal(32, ScanEngine.MaxDifferingBits(0.8f, 160));
+	}
+
+	[Fact]
+	public void EqualWindows_KeepTheEarliestOffset() {
+		uint[] shorter = { 0xDEADBEEF, 0xCAFEBABE };
+		uint[] longer = { 0x12345678, 0xDEADBEEF, 0xCAFEBABE, 0xDEADBEEF, 0xCAFEBABE };
+		var (sim, offset) = ScanEngine.SlidingWindowCompare(shorter, longer, 0.5f);
+		Assert.Equal(1f, sim);
+		Assert.Equal(1, offset);
+	}
+
+	[Fact]
+	public void ThresholdAboveOne_MatchesNothing() {
+		uint[] a = { 0xAAAAAAAA, 0xBBBBBBBB };
+		Assert.Equal((0f, 0), ScanEngine.SlidingWindowCompare(a, a, 1.01f));
+	}
 }

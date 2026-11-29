@@ -197,13 +197,50 @@ public class NeedsAudioFingerprintTests {
 	}
 
 	[Fact]
-	public void CompletedAudioFailure_NotRetriedEvenWithAlwaysRetry() {
-		// A genuine (completed) extraction failure records flag + empty fingerprint;
-		// the non-null fingerprint keeps it blocked so only crash-quarantined entries retry.
+	public void CompletedAudioFailure_IsSkippedByDefault() {
+		// A completed extraction failure records flag + empty fingerprint.
 		var entry = VideoEntry();
 		entry.Flags.Set(EntryFlags.AudioFingerprintError);
 		entry.AudioFingerprint = Array.Empty<uint>();
 
+		Assert.False(ScanEngine.NeedsAudioFingerprint(entry, true, alwaysRetryFailedSampling: false));
+	}
+
+	[Fact]
+	public void CompletedAudioFailure_RetriedWithAlwaysRetryFailedSampling() {
+		// The empty fingerprint must not block the retry: otherwise a failure (a locked file,
+		// a share that dropped mid-read) could never be undone, not even by the setting.
+		var entry = VideoEntry();
+		entry.Flags.Set(EntryFlags.AudioFingerprintError);
+		entry.AudioFingerprint = Array.Empty<uint>();
+
+		Assert.True(ScanEngine.NeedsAudioFingerprint(entry, true, alwaysRetryFailedSampling: true));
+	}
+
+	[Fact]
+	public void ErrorFlagClearedInTheEditor_MakesTheEntryEligibleAgain() {
+		// The database editor clears AudioFingerprintError but leaves the empty fingerprint.
+		var entry = VideoEntry();
+		entry.AudioFingerprint = Array.Empty<uint>();
+
+		Assert.True(ScanEngine.NeedsAudioFingerprint(entry, true, alwaysRetryFailedSampling: false));
+	}
+
+	[Fact]
+	public void ProbedFileWithoutAudioStream_IsMarkedAudiolessWithoutDecoding() {
+		// The path does not exist: reaching FFmpeg would fail and set AudioFingerprintError.
+		var entry = VideoEntry();
+		entry.Flags.Set(EntryFlags.AudioFingerprintError);
+		entry.mediaInfo = new MediaInfo {
+			Duration = TimeSpan.FromSeconds(60),
+			Streams = new[] { new MediaInfo.StreamInfo { CodecType = "video" } },
+		};
+
+		ScanEngine.ExtractAudioFingerprint(entry);
+
+		Assert.True(entry.Flags.Has(EntryFlags.NoAudioTrack));
+		Assert.False(entry.Flags.Has(EntryFlags.AudioFingerprintError));
+		Assert.Empty(entry.AudioFingerprint!);
 		Assert.False(ScanEngine.NeedsAudioFingerprint(entry, true, alwaysRetryFailedSampling: true));
 	}
 

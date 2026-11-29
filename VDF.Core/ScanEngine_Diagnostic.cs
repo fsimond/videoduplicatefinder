@@ -441,10 +441,9 @@ namespace VDF.Core {
 			FileEntry[] pair = { source, clip };
 			for (int i = 0; i < 2; i++) {
 				FileEntry entry = pair[i];
-				if (entry.AudioFingerprint == null &&
-					!entry.Flags.Has(EntryFlags.NoAudioTrack) &&
-					!entry.Flags.Has(EntryFlags.AudioFingerprintError) &&
-					!entry.Flags.Has(EntryFlags.SilentAudioTrack)) {
+				// Same rule as the scan: a missing fingerprint is extracted, and a failed one is
+				// retried when "Always retry failed sampling" is on.
+				if (NeedsAudioFingerprint(entry, partialClipDetectionEnabled: true, Settings.AlwaysRetryFailedSampling)) {
 					sb.AppendLine($"Extracting audio fingerprint of the {labels[i]}...");
 					ExtractAudioFingerprint(entry);
 				}
