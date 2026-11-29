@@ -139,6 +139,9 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		/// </summary>
 		public bool HasStreamGroups => _pFormatContext != null && _pFormatContext->nb_stream_groups > 0;
 
+		/// <summary>The container's media info, as ffprobe would report it (see <see cref="NativeMediaInfoReader"/>).</summary>
+		public MediaInfo ReadMediaInfo() => NativeMediaInfoReader.Read(_pFormatContext);
+
 		protected virtual void Dispose(bool disposing) {
 			ReleaseUnmanaged();
 		}

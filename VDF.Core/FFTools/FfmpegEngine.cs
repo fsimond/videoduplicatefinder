@@ -328,12 +328,17 @@ namespace VDF.Core.FFTools {
 			ref int tooDarkCounter,
 			Action<int>? onSampleComplete,
 			out FfmpegErrorCategory failureCategory,
-			AI.IEmbeddingFrameSink? embeddingSink = null) {
+			AI.IEmbeddingFrameSink? embeddingSink = null,
+			VideoStreamDecoder? openDecoder = null) {
 			const int N = 32;
 			failureCategory = FfmpegErrorCategory.Unknown;
 			try {
 				FfmpegLogCapture.Reset();
-				using var vsd = new VideoStreamDecoder(videoFile.Path, GetConfiguredHardwareDeviceType(), analysisDecode: FastAnalysisDecode);
+				// Reuse the decoder the probe step opened (OpenNativeForProbe); the caller owns it.
+				using VideoStreamDecoder? ownDecoder = openDecoder == null
+					? new VideoStreamDecoder(videoFile.Path, GetConfiguredHardwareDeviceType(), analysisDecode: FastAnalysisDecode)
+					: null;
+				VideoStreamDecoder vsd = openDecoder ?? ownDecoder!;
 				VideoFrameConverter? converter = null;
 				VideoFrameConverter? aiConverter = null;
 				Size converterSourceSize = default;
@@ -1000,7 +1005,41 @@ namespace VDF.Core.FFTools {
 			return false;
 		}
 
-		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null, AI.IEmbeddingFrameSink? embeddingSink = null) {
+		/// <summary>
+		/// Native probe for a video the scan has no media info for yet: opens the decoder the
+		/// frame sampling needs anyway and reads the media info from its analysed container,
+		/// instead of starting an ffprobe process that opens and analyses the file a second
+		/// time. Returns the open decoder (the caller passes it to
+		/// <see cref="GetGrayBytesFromVideo"/> and disposes it) or null when the native binding
+		/// is off or the file cannot be opened natively — the caller then runs ffprobe as before.
+		/// </summary>
+		internal static VideoStreamDecoder? OpenNativeForProbe(string path, bool extendedLogging, out MediaInfo? info) {
+			info = null;
+			if (!ShouldUseNativeBinding)
+				return null;
+			VideoStreamDecoder? decoder = null;
+			try {
+				decoder = new VideoStreamDecoder(path, GetConfiguredHardwareDeviceType(), analysisDecode: FastAnalysisDecode);
+				info = decoder.ReadMediaInfo();
+				return decoder;
+			}
+			catch (Exception e) {
+				// Not a native failure on its own: ffprobe and the sampling fallbacks decide.
+				decoder?.Dispose();
+				info = null;
+				if (extendedLogging)
+					Logger.Instance.Info($"Native probe failed for '{path}', using FFprobe: {e.Message}");
+				return null;
+			}
+		}
+
+		/// <param name="openDecoder">
+		/// A decoder already open on this file (from <see cref="OpenNativeForProbe"/>); the
+		/// native batch reuses it instead of opening the file again. Ownership passes to this
+		/// method, which disposes it on every path.
+		/// </param>
+		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null, AI.IEmbeddingFrameSink? embeddingSink = null, VideoStreamDecoder? openDecoder = null) {
+			using VideoStreamDecoder? ownedOpenDecoder = openDecoder;
 			// Count missing up front so the TooDark check below compares against samples
 			// we actually extracted this run, not the total positions (which may already
 			// be partially cached from a prior scan).
@@ -1018,7 +1057,7 @@ namespace VDF.Core.FFTools {
 			// The for-loop fallback below recreates them per position, so on a 4-position scan
 			// this avoids ~3x of the per-file FFmpeg setup cost.
 			if (ShouldUseNativeBinding) {
-				if (TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter, onSampleComplete, out FfmpegErrorCategory nativeFailureCategory, embeddingSink)) {
+				if (TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter, onSampleComplete, out FfmpegErrorCategory nativeFailureCategory, embeddingSink, openDecoder)) {
 					if (missingPositions > 0 && tooDarkCounter == missingPositions) {
 						videoFile.Flags.Set(EntryFlags.TooDark);
 						Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
