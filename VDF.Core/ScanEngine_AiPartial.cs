@@ -47,6 +47,166 @@ namespace VDF.Core {
 		/// <summary>What the last dense sampling phase did, for tests and diagnostics.</summary>
 		internal (int Extracted, int Cached, int Failed, int SkippedFailed) LastDenseSamplingCounts { get; private set; }
 
+		DenseEmbeddingStore? coReadDenseStore;
+
+		/// <summary>The keyframe store for the AI partial pass: the one the deferred audio pass already loaded, else from disk.</summary>
+		DenseEmbeddingStore TakeDenseStore() {
+			DenseEmbeddingStore store = coReadDenseStore ?? DenseEmbeddingStore.Load();
+			coReadDenseStore = null;
+			if (store.Count > 0)
+				Logger.Instance.Info($"AI partial detection: keyframe cache loaded ({store.Count:N0} record(s)).");
+			return store;
+		}
+
+		/// <summary>
+		/// Samples the dense keyframes of a video and embeds them into the shared store, or returns
+		/// the cached record. One ONNX session serves every worker; inference is serialized while
+		/// other files decode. Used by the AI partial pass, and by the deferred audio pass to read
+		/// the keyframes alongside the audio (one read of the file instead of two).
+		/// </summary>
+		sealed class DenseKeyframeSampler : IDisposable {
+			readonly ScanEngine engine;
+			readonly DenseEmbeddingStore store;
+			readonly OnnxEmbedder embedder;
+			readonly object embedLock = new();
+			readonly PeriodicCheckpoint storeCheckpoint;
+			int extracted, cached, failed, skippedFailed;
+
+			internal DenseKeyframeSampler(ScanEngine engine, DenseEmbeddingStore store) {
+				this.engine = engine;
+				this.store = store;
+				embedder = new OnnxEmbedder(AiComponents.ModelPath);
+				// Sampling keyframes for a large library runs for hours, and the sidecar used
+				// to be written only after the very last file - so a crash, or the kill that
+				// ends a run the user believes is hung, threw ALL of it away and the next scan
+				// started from zero (#865). Checkpoint on the database's own interval instead.
+				storeCheckpoint = new PeriodicCheckpoint(TimeSpan.FromMinutes(engine.Settings.DatabaseCheckpointIntervalMinutes));
+			}
+
+			internal (int Extracted, int Cached, int Failed, int SkippedFailed) Counts => (extracted, cached, failed, skippedFailed);
+
+			/// <summary>Whether <see cref="GetOrSample"/> would decode the file (no usable cached record).</summary>
+			internal bool NeedsSampling(FileEntry entry) {
+				var info = new FileInfo(entry.Path);
+				if (!info.Exists)
+					return false;
+				if (!store.TryGet(entry.Path, info.Length, info.LastWriteTimeUtc.Ticks, out var record))
+					return true;
+				return record.IsFailure && engine.Settings.AlwaysRetryFailedSampling;
+			}
+
+			internal void TryCheckpoint() =>
+				storeCheckpoint.TryRun(() => {
+					// No pruning mid-phase: records are still being added, and the keep-set
+					// is only meaningful for the final save.
+					store.Save(keepOnly: null);
+					Logger.Instance.Info($"AI partial detection: keyframe cache checkpointed ({store.Count:N0} record(s)).");
+				});
+
+			/// <summary>The video's dense keyframe record, cached or sampled now; null when it has none (missing, failed, skipped).</summary>
+			internal DenseEmbeddingStore.DenseRecord? GetOrSample(FileEntry entry) {
+				try {
+					var info = new FileInfo(entry.Path);
+					if (!info.Exists)
+						return null;
+					if (store.TryGet(entry.Path, info.Length, info.LastWriteTimeUtc.Ticks, out var cachedRecord)) {
+						if (!cachedRecord.IsFailure) {
+							Interlocked.Increment(ref cached);
+							return cachedRecord;
+						}
+						// Failed on an earlier scan and unchanged since: decoding it again
+						// would fail again, after hours on a large file (#880). Same rule as
+						// failed frame sampling, and the same setting brings it back.
+						if (!engine.Settings.AlwaysRetryFailedSampling) {
+							Interlocked.Increment(ref skippedFailed);
+							return null;
+						}
+					}
+					double duration = entry.mediaInfo!.Duration.TotalSeconds;
+					double interval = GetAiPartialIntervalSeconds(duration);
+					// Frames stream straight from ffmpeg into 16-frame embedding batches of
+					// pooled buffers — at most one batch per worker is alive, instead of the
+					// whole 400-frame sweep (up to 60 MB, twice) the old code held (#878).
+					// Invalid slots (dark or duplicated frames) stay on the timeline as
+					// empty arrays — never embedded, never matched.
+					var embedded = new List<byte[]>(96);
+					var filter = new DenseFrameFilter();
+					var batch = new List<byte[]>(OnnxEmbedder.MaxBatch);
+					var batchSlots = new List<int>(OnnxEmbedder.MaxBatch);
+					bool embedderFailed = false;
+					void FlushBatch() {
+						if (batch.Count == 0)
+							return;
+						byte[][] vectors;
+						// Inference is serial (one session, CPU-bound) while other files
+						// decode; ffmpeg simply blocks on its full stdout pipe meanwhile.
+						try {
+							lock (embedLock)
+								vectors = embedder.EmbedBatchQuantized(batch);
+						}
+						catch {
+							embedderFailed = true;
+							throw;
+						}
+						for (int k = 0; k < vectors.Length; k++)
+							embedded[batchSlots[k]] = vectors[k];
+						foreach (byte[] frame in batch)
+							FramePool.Shared.Return(frame);
+						batch.Clear();
+						batchSlots.Clear();
+					}
+					int frameCount;
+					try {
+						frameCount = FfmpegEngine.StreamDenseAiFrames(entry.Path, interval, AiPartialMaxFramesPerFile,
+							engine.Settings.ExtendedFFToolsLogging, frame => {
+								int slot = embedded.Count;
+								embedded.Add(Array.Empty<byte>());
+								if (filter.IsUsable(frame)) {
+									batch.Add(frame);
+									batchSlots.Add(slot);
+									if (batch.Count == OnnxEmbedder.MaxBatch)
+										FlushBatch();
+								}
+								else
+									FramePool.Shared.Return(frame);
+							}, engine.cancelationTokenSource.Token);
+						if (frameCount >= 0)
+							FlushBatch();
+					}
+					finally {
+						// A failure mid-stream leaves unflushed frames behind — recycle them.
+						foreach (byte[] frame in batch)
+							FramePool.Shared.Return(frame);
+						batch.Clear();
+					}
+					if (frameCount < 0) {
+						// Already logged by the engine; partial embeddings are discarded so
+						// the record stays all-or-nothing like before.
+						Interlocked.Increment(ref failed);
+						// Remembered, unless the fault was the embedder's (an ONNX runtime
+						// problem would otherwise mark every file) or the scan was stopped.
+						if (!embedderFailed && !engine.cancelationTokenSource.IsCancellationRequested)
+							store.Put(entry.Path, DenseEmbeddingStore.DenseRecord.Failure(info.Length, info.LastWriteTimeUtc.Ticks, (float)interval));
+						return null;
+					}
+					var record = new DenseEmbeddingStore.DenseRecord(info.Length, info.LastWriteTimeUtc.Ticks, (float)interval, embedded.ToArray());
+					store.Put(entry.Path, record);
+					Interlocked.Increment(ref extracted);
+					return record;
+				}
+				catch (OperationCanceledException) {
+					throw;
+				}
+				catch (Exception e) {
+					Interlocked.Increment(ref failed);
+					Logger.Instance.Warn($"AI partial detection: dense sampling failed for '{entry.Path}': {e.Message}");
+					return null;
+				}
+			}
+
+			public void Dispose() => embedder.Dispose();
+		}
+
 		internal void ScanForPartialDuplicatesVisual() {
 			// Claim the phase BEFORE the prep work below. Scanning the database for eligible
 			// videos and loading the keyframe sidecar are silent minutes on a large library,
@@ -65,136 +225,27 @@ namespace VDF.Core {
 			}
 
 			// ── Phase A: dense keyframe embeddings (sidecar-cached) ─────────────
-			var store = DenseEmbeddingStore.Load();
-			if (store.Count > 0)
-				Logger.Instance.Info($"AI partial detection: keyframe cache loaded ({store.Count:N0} record(s)).");
+			// The deferred audio fingerprinting may have loaded the store already and put the
+			// keyframes it read alongside the audio into it (FingerprintPartialCandidates).
+			var store = TakeDenseStore();
 			InitProgress(videos.Count, T("Scan.Stage.AiDenseSampling"));
 			var dense = new DenseEmbeddingStore.DenseRecord?[videos.Count];
-			int extracted = 0, cached = 0, failed = 0, skippedFailed = 0;
-			using (var embedder = new OnnxEmbedder(AiComponents.ModelPath)) {
-				object embedLock = new();
-				// Sampling keyframes for a large library runs for hours, and the sidecar used
-				// to be written only after the very last file - so a crash, or the kill that
-				// ends a run the user believes is hung, threw ALL of it away and the next scan
-				// started from zero (#865). Checkpoint on the database's own interval instead.
-				var storeCheckpoint = new PeriodicCheckpoint(TimeSpan.FromMinutes(Settings.DatabaseCheckpointIntervalMinutes));
-				void TryCheckpointStore() =>
-					storeCheckpoint.TryRun(() => {
-						// No pruning mid-phase: records are still being added, and the keep-set
-						// is only meaningful for the final save.
-						store.Save(keepOnly: null);
-						Logger.Instance.Info($"AI partial detection: keyframe cache checkpointed ({store.Count:N0} record(s)).");
-					});
-				void ProcessVideo(int i) {
-					if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
-						return;
-					FileEntry entry = videos[i];
-					try {
-						var info = new FileInfo(entry.Path);
-						if (!info.Exists)
-							return;
-						if (store.TryGet(entry.Path, info.Length, info.LastWriteTimeUtc.Ticks, out var cachedRecord)) {
-							if (!cachedRecord.IsFailure) {
-								dense[i] = cachedRecord;
-								Interlocked.Increment(ref cached);
-								return;
-							}
-							// Failed on an earlier scan and unchanged since: decoding it again
-							// would fail again, after hours on a large file (#880). Same rule as
-							// failed frame sampling, and the same setting brings it back.
-							if (!Settings.AlwaysRetryFailedSampling) {
-								Interlocked.Increment(ref skippedFailed);
-								return;
-							}
-						}
-						double duration = entry.mediaInfo!.Duration.TotalSeconds;
-						double interval = GetAiPartialIntervalSeconds(duration);
-						// Frames stream straight from ffmpeg into 16-frame embedding batches of
-						// pooled buffers — at most one batch per worker is alive, instead of the
-						// whole 400-frame sweep (up to 60 MB, twice) the old code held (#878).
-						// Invalid slots (dark or duplicated frames) stay on the timeline as
-						// empty arrays — never embedded, never matched.
-						var embedded = new List<byte[]>(96);
-						var filter = new DenseFrameFilter();
-						var batch = new List<byte[]>(OnnxEmbedder.MaxBatch);
-						var batchSlots = new List<int>(OnnxEmbedder.MaxBatch);
-						bool embedderFailed = false;
-						void FlushBatch() {
-							if (batch.Count == 0)
-								return;
-							byte[][] vectors;
-							// Inference is serial (one session, CPU-bound) while other files
-							// decode; ffmpeg simply blocks on its full stdout pipe meanwhile.
-							try {
-								lock (embedLock)
-									vectors = embedder.EmbedBatchQuantized(batch);
-							}
-							catch {
-								embedderFailed = true;
-								throw;
-							}
-							for (int k = 0; k < vectors.Length; k++)
-								embedded[batchSlots[k]] = vectors[k];
-							foreach (byte[] frame in batch)
-								FramePool.Shared.Return(frame);
-							batch.Clear();
-							batchSlots.Clear();
-						}
-						int frameCount;
-						try {
-							frameCount = FfmpegEngine.StreamDenseAiFrames(entry.Path, interval, AiPartialMaxFramesPerFile,
-								Settings.ExtendedFFToolsLogging, frame => {
-									int slot = embedded.Count;
-									embedded.Add(Array.Empty<byte>());
-									if (filter.IsUsable(frame)) {
-										batch.Add(frame);
-										batchSlots.Add(slot);
-										if (batch.Count == OnnxEmbedder.MaxBatch)
-											FlushBatch();
-									}
-									else
-										FramePool.Shared.Return(frame);
-								}, cancelationTokenSource.Token);
-							if (frameCount >= 0)
-								FlushBatch();
-						}
-						finally {
-							// A failure mid-stream leaves unflushed frames behind — recycle them.
-							foreach (byte[] frame in batch)
-								FramePool.Shared.Return(frame);
-							batch.Clear();
-						}
-						if (frameCount < 0) {
-							// Already logged by the engine; partial embeddings are discarded so
-							// the record stays all-or-nothing like before.
-							Interlocked.Increment(ref failed);
-							// Remembered, unless the fault was the embedder's (an ONNX runtime
-							// problem would otherwise mark every file) or the scan was stopped.
-							if (!embedderFailed && !cancelationTokenSource.IsCancellationRequested)
-								store.Put(entry.Path, DenseEmbeddingStore.DenseRecord.Failure(info.Length, info.LastWriteTimeUtc.Ticks, (float)interval));
-							return;
-						}
-						var record = new DenseEmbeddingStore.DenseRecord(info.Length, info.LastWriteTimeUtc.Ticks, (float)interval, embedded.ToArray());
-						store.Put(entry.Path, record);
-						dense[i] = record;
-						Interlocked.Increment(ref extracted);
-					}
-					catch (OperationCanceledException) {
-						throw;
-					}
-					catch (Exception e) {
-						Interlocked.Increment(ref failed);
-						Logger.Instance.Warn($"AI partial detection: dense sampling failed for '{entry.Path}': {e.Message}");
-					}
-					finally {
-						IncrementProgress(Path.GetFileName(entry.Path));
-						TryCheckpointStore();
-					}
-				}
-
+			int extracted, cached, failed, skippedFailed;
+			using (var sampler = new DenseKeyframeSampler(this, store)) {
 				// Reads WHOLE files off disk (the keyframe stream decodes the full video), so it
 				// runs with the per-drive caps of the gather pass (#857).
-				RunPerDrive(videos, "AI partial detection", ProcessVideo);
+				RunPerDrive(videos, "AI partial detection", i => {
+					if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
+						return;
+					try {
+						dense[i] = sampler.GetOrSample(videos[i]);
+					}
+					finally {
+						IncrementProgress(Path.GetFileName(videos[i].Path));
+						sampler.TryCheckpoint();
+					}
+				});
+				(extracted, cached, failed, skippedFailed) = sampler.Counts;
 			}
 			// Keep-set = the whole database, NOT this scan's eligible videos: pruning to the
 			// eligible set wiped other libraries' records on every alternating scan, and even

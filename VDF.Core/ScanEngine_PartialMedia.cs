@@ -15,6 +15,7 @@
 //
 
 using System.Linq;
+using VDF.Core.AI;
 using VDF.Core.Utils;
 
 namespace VDF.Core {
@@ -28,10 +29,67 @@ namespace VDF.Core {
 
 		/// <summary>What the last deferred fingerprinting did, for tests and diagnostics.</summary>
 		internal (int Extracted, int GroupedSkipped) LastDeferredFingerprintCounts { get; private set; }
+		internal int LastCoReadCount { get; private set; }
 
 		/// <summary>How a deferred fingerprint is extracted; tests replace it to run without FFmpeg.</summary>
 		internal Action<FileEntry, CancellationToken, Action<double>?> ExtractFingerprintForPartialPass =
 			(entry, ct, onProgress) => ExtractAudioFingerprint(entry, ct, onProgress);
+
+		/// <summary>
+		/// Reads a file's AI partial keyframes while its audio is being fingerprinted. Both
+		/// decode the whole file; run at the same time on the same file, the second reader is
+		/// served from the OS file cache, so the file comes off the disk about once instead of
+		/// twice (measured on a USB hard disk, 1.6 GB WMV: 7.6 s audio alone, 7.2 s keyframes
+		/// alone, 8.0 s both at once). Separate phases read it twice, hours apart, by which time
+		/// the cache holds other files.
+		/// </summary>
+		internal interface IKeyframeCoReader : IDisposable {
+			bool NeedsSampling(FileEntry entry);
+			void Sample(FileEntry entry);
+			void TryCheckpoint();
+		}
+
+		sealed class DenseKeyframeCoReader : IKeyframeCoReader {
+			readonly DenseKeyframeSampler sampler;
+			readonly DenseEmbeddingStore store;
+			int sampled;
+			internal DenseKeyframeCoReader(ScanEngine engine, DenseEmbeddingStore store) {
+				this.store = store;
+				sampler = new DenseKeyframeSampler(engine, store);
+			}
+			public bool NeedsSampling(FileEntry entry) => sampler.NeedsSampling(entry);
+			public void Sample(FileEntry entry) {
+				Interlocked.Increment(ref sampled);
+				sampler.GetOrSample(entry);
+			}
+			public void TryCheckpoint() => sampler.TryCheckpoint();
+			public void Dispose() {
+				sampler.Dispose();
+				// The AI partial pass saves again with its keep-set; this save keeps the work if
+				// the scan stops before that pass. Writing the sidecar takes minutes on a large
+				// library, so only when something was read.
+				if (sampled > 0)
+					store.Save(keepOnly: null);
+			}
+		}
+
+		/// <summary>
+		/// The keyframe co-reader for the deferred audio pass, or null when the AI partial pass is
+		/// off. Created only once there are fingerprints to extract: it loads the ONNX model and the
+		/// keyframe store, which then stays loaded for that pass (<see cref="TakeDenseStore"/>).
+		/// Tests replace it.
+		/// </summary>
+		internal Func<IKeyframeCoReader?>? CreateKeyframeCoReader;
+
+		IKeyframeCoReader? DefaultKeyframeCoReader() {
+			if (!Settings.EnableAiPartialDetection)
+				return null;
+			coReadDenseStore ??= DenseEmbeddingStore.Load();
+			return new DenseKeyframeCoReader(this, coReadDenseStore);
+		}
+
+		/// <summary>Eligible for the AI partial pass (same duration floor as <see cref="ScanForPartialDuplicatesVisual"/>).</summary>
+		static bool QualifiesForAiPartial(FileEntry e) => (e.mediaInfo?.Duration.TotalSeconds ?? 0) >= 3;
 
 		/// <summary>
 		/// Deferred audio fingerprinting, at the start of the audio partial-clip pass. A
@@ -48,8 +106,13 @@ namespace VDF.Core {
 		void FingerprintPartialCandidates() {
 			bool retry = Settings.AlwaysRetryFailedSampling;
 			var attempted = new HashSet<FileEntry>(ReferenceEqualityComparer.Instance);
-			int extracted = 0;
+			int extracted = 0, coRead = 0;
 			string label = T("Scan.Stage.AudioFingerprint");
+			IKeyframeCoReader? keyframes = null;
+			bool keyframesCreated = false;
+			// Claim the stage before the candidate selection: the previous phase's label and
+			// counters must not sit on screen while it runs (#865).
+			InitProgress(1, label);
 			try {
 				while (!cancelationTokenSource.IsCancellationRequested) {
 					var (candidates, _) = SelectPartialCandidates(DatabaseUtils.Database
@@ -63,6 +126,10 @@ namespace VDF.Core {
 						break;
 					foreach (FileEntry e in todo)
 						attempted.Add(e);
+					if (!keyframesCreated) {
+						keyframesCreated = true;
+						keyframes = (CreateKeyframeCoReader ?? DefaultKeyframeCoReader)();
+					}
 
 					Logger.Instance.Info($"Partial clip detection: extracting {todo.Count:N0} audio fingerprint(s)...");
 					InitProgress(todo.Count, label);
@@ -71,6 +138,15 @@ namespace VDF.Core {
 							return;
 						FileEntry entry = todo[i];
 						string path = entry.Path;
+						// The keyframes start first: the keyframe reader waits on the serialized
+						// embedder, so it is the one that falls behind and reads from the cache.
+						Task? keyframeRead = null;
+						if (keyframes != null && QualifiesForAiPartial(entry) && keyframes.NeedsSampling(entry)) {
+							// Long-running: the read blocks on I/O for the whole file; keep it off the pool.
+							keyframeRead = Task.Factory.StartNew(() => keyframes.Sample(entry), CancellationToken.None,
+								TaskCreationOptions.LongRunning, TaskScheduler.Default);
+							Interlocked.Increment(ref coRead);
+						}
 						ScanCrashJournal.Begin(ScanCrashJournal.PhaseAudio, path);
 						try {
 							ExtractFingerprintForPartialPass(entry, cancelationTokenSource.Token,
@@ -87,12 +163,18 @@ namespace VDF.Core {
 						}
 						finally {
 							ScanCrashJournal.End();
+							// The slot is free only once both readers are done with the file.
+							// Sample handles its own failures; a Stop surfaces as cancellation.
+							try { keyframeRead?.GetAwaiter().GetResult(); }
+							catch (OperationCanceledException) { }
+							keyframes?.TryCheckpoint();
 							IncrementProgress(Path.GetFileName(path));
 						}
 					});
 				}
 			}
 			finally {
+				keyframes?.Dispose();
 				if (extracted > 0) {
 					lock (checkpointLock) {
 						try {
@@ -110,7 +192,9 @@ namespace VDF.Core {
 			FFTools.FfmpegEngine.DecodeWorkers?.TrimIdle(2);
 			int groupedSkipped = CountGroupedWithoutFingerprint(retry);
 			LastDeferredFingerprintCounts = (extracted, groupedSkipped);
+			LastCoReadCount = coRead;
 			Logger.Instance.Info($"Partial clip detection: {extracted:N0} audio fingerprint(s) extracted" +
+				(coRead > 0 ? $" ({coRead:N0} with their AI keyframes in the same read)" : "") +
 				(groupedSkipped > 0
 					? $"; {groupedSkipped:N0} full duplicate(s) skipped, another member of their group stands in. A later compare-only run uses cached fingerprints only."
 					: "."));

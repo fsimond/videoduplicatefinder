@@ -161,6 +161,92 @@ public sealed class DeferredAudioFingerprintTests : IDisposable {
 		Assert.Equal(new[] { "source.mp4" }, extractedNames);
 	}
 
+	sealed class FakeKeyframes : ScanEngine.IKeyframeCoReader {
+		public readonly ConcurrentBag<string> Sampled = new();
+		public readonly HashSet<string> Cached = new(StringComparer.OrdinalIgnoreCase);
+		public readonly ManualResetEventSlim KeyframeReadRunning = new();
+		public bool Disposed;
+		public bool NeedsSampling(FileEntry entry) => !Cached.Contains(Path.GetFileName(entry.Path));
+		public void Sample(FileEntry entry) {
+			Sampled.Add(Path.GetFileName(entry.Path));
+			KeyframeReadRunning.Set();
+		}
+		public void TryCheckpoint() { }
+		public void Dispose() => Disposed = true;
+	}
+
+	/// <summary>
+	/// With the AI partial pass on, the keyframes of a file are read while its audio is: the
+	/// audio extractor below only finishes once the keyframe read of the same file has started.
+	/// </summary>
+	[Fact]
+	public void KeyframesAreReadAtTheSameTimeAsTheAudio() {
+		var source = Add("source.mp4", 20, SourceFingerprint);
+		Add("clip.mp4", 6, SourceFingerprint[5..11]);
+		var engine = NewEngine();
+		var fake = new FakeKeyframes();
+		engine.CreateKeyframeCoReader = () => fake;
+		var overlapped = new ConcurrentBag<bool>();
+		var extract = engine.ExtractFingerprintForPartialPass;
+		engine.ExtractFingerprintForPartialPass = (entry, ct, p) => {
+			overlapped.Add(fake.KeyframeReadRunning.Wait(TimeSpan.FromSeconds(10)));
+			fake.KeyframeReadRunning.Reset();
+			extract(entry, ct, p);
+		};
+
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(new[] { "clip.mp4", "source.mp4" }, fake.Sampled.OrderBy(n => n));
+		Assert.Equal(2, overlapped.Count);
+		Assert.All(overlapped, Assert.True);
+		Assert.Equal(2, engine.LastCoReadCount);
+		Assert.True(fake.Disposed);
+		Assert.NotNull(source.AudioFingerprint);
+	}
+
+	[Fact]
+	public void CachedOrTooShortVideos_GetNoKeyframeRead() {
+		Add("source.mp4", 20, SourceFingerprint);
+		Add("clip.mp4", 6, SourceFingerprint[5..11]);
+		Add("tiny.mp4", 2, UnrelatedFingerprint[..3]);
+		var engine = NewEngine();
+		var fake = new FakeKeyframes();
+		fake.Cached.Add("source.mp4");
+		engine.CreateKeyframeCoReader = () => fake;
+
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(new[] { "clip.mp4" }, fake.Sampled);
+		Assert.Equal(new[] { "clip.mp4", "source.mp4", "tiny.mp4" }, extractedNames.OrderBy(n => n));
+	}
+
+	/// <summary>Nothing to fingerprint: no keyframe reader, so no ONNX model load and no sidecar rewrite.</summary>
+	[Fact]
+	public void NothingToFingerprint_NeverCreatesTheKeyframeReader() {
+		var source = Add("source.mp4", 20, SourceFingerprint);
+		source.AudioFingerprint = SourceFingerprint;
+		var engine = NewEngine();
+		int created = 0;
+		engine.CreateKeyframeCoReader = () => { created++; return new FakeKeyframes(); };
+
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(0, created);
+		Assert.Empty(extractedNames);
+	}
+
+	[Fact]
+	public void WithoutAiPartial_NoKeyframeReaderIsCreated() {
+		Add("source.mp4", 20, SourceFingerprint);
+		var engine = NewEngine();
+		engine.Settings.EnableAiPartialDetection = false;
+
+		engine.ScanForPartialDuplicates(); // the default factory must not touch the AI components
+
+		Assert.Equal(0, engine.LastCoReadCount);
+		Assert.Equal(new[] { "source.mp4" }, extractedNames);
+	}
+
 	[Fact]
 	public void PendingWorkIsConsumedOnce() {
 		Add("source.mp4", 20, SourceFingerprint);
