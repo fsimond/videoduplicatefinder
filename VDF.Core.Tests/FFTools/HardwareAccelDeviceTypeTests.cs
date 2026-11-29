@@ -25,6 +25,7 @@ namespace VDF.Core.Tests.FFTools;
 /// on some drivers), so it is downgraded to software decoding here. Other modes map
 /// straight through.
 /// </summary>
+[Collection("FfmpegEngineStatics")] // mutates FfmpegEngine.HardwareAccelerationMode
 public class HardwareAccelDeviceTypeTests {
 	[Fact]
 	public void Vulkan_DowngradesToSoftwareForNativeBinding() {

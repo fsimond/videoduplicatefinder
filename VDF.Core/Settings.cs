@@ -38,6 +38,14 @@ namespace VDF.Core {
 		/// get the full decode. Turn off to reproduce full-decode samples exactly.
 		/// </summary>
 		public bool FastAnalysisDecode = true;
+		/// <summary>
+		/// With <see cref="UseNativeFfmpegBinding"/>: run the native FFmpeg work in decode worker
+		/// processes instead of inside VDF, so a decoder crash on a broken file (#861/#863) ends
+		/// a worker and quarantines that file instead of taking VDF down. Workers are reused
+		/// across files, so it keeps the native binding's speed. Only takes effect in frontends
+		/// that can start workers (GUI, CLI, Web).
+		/// </summary>
+		public bool IsolateNativeDecoding = true;
 		public bool IncludeSubDirectories = true;
 		public bool IncludeImages = true;
 		public bool ExtendedFFToolsLogging;

@@ -32,6 +32,11 @@ namespace VDF.GUI {
 		// yet and stuff might break.
 		[STAThread]
 		public static int Main(string[] args) {
+			// Decode worker mode (native FFmpeg work isolated from the UI process): before any
+			// Avalonia or console setup.
+			if (VDF.Core.FFTools.DecodeWorker.DecodeWorkerHost.TryRun(args, out int workerExitCode))
+				return workerExitCode;
+			VDF.Core.FFTools.DecodeWorker.DecodeWorkerPool.UseCurrentExecutable();
 
 			Option<FileInfo> settingsOption = new("--settings", new[] { "-s" }) {
 				Description = "Path to a settings file to load and save."

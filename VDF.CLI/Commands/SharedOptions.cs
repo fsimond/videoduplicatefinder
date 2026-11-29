@@ -115,6 +115,10 @@ namespace VDF.CLI.Commands {
 			Description = "Decode sampled frames completely (with deblocking and every frame up to the sample position) instead of the faster analysis decode. Use to reproduce samples of older versions exactly."
 		};
 
+		internal static readonly Option<bool> InProcessNative = new("--in-process-native") {
+			Description = "With --native-ffmpeg: decode inside the vdf-cli process instead of in decode worker processes. Workers keep a decoder crash on a broken file from ending the whole run."
+		};
+
 		internal static readonly Option<FFHardwareAccelerationMode> HardwareAccel = new("--hardware-accel") {
 			Description = "FFmpeg hardware acceleration mode (none, auto, cuda, vaapi, etc.). Default: none.",
 			DefaultValueFactory = _ => FFHardwareAccelerationMode.none
@@ -230,6 +234,7 @@ namespace VDF.CLI.Commands {
 				s.PHashRequiredMatchingSampleRatio = (float)Math.Clamp(r.GetValue(PhashSampleRatio), 0.01d, 1d);
 			if (r.GetResult(NativeFfmpeg) != null) s.UseNativeFfmpegBinding = r.GetValue(NativeFfmpeg);
 			if (r.GetResult(FullDecode) != null) s.FastAnalysisDecode = !r.GetValue(FullDecode);
+			if (r.GetResult(InProcessNative) != null) s.IsolateNativeDecoding = !r.GetValue(InProcessNative);
 			if (r.GetResult(HardwareAccel) != null) s.HardwareAccelerationMode = r.GetValue(HardwareAccel);
 
 			var db = r.GetValue(Database);
@@ -270,6 +275,7 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(PhashSampleRatio);
 			cmd.Options.Add(NativeFfmpeg);
 			cmd.Options.Add(FullDecode);
+			cmd.Options.Add(InProcessNative);
 			cmd.Options.Add(HardwareAccel);
 			cmd.Options.Add(CustomFfArgs);
 			cmd.Options.Add(EnablePartialClipDetection);
@@ -301,6 +307,7 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(PhashSampleRatio);
 			cmd.Options.Add(NativeFfmpeg);
 			cmd.Options.Add(FullDecode);
+			cmd.Options.Add(InProcessNative);
 			cmd.Options.Add(HardwareAccel);
 			cmd.Options.Add(CustomFfArgs);
 			cmd.Options.Add(CheckpointInterval);

@@ -79,8 +79,17 @@ namespace VDF.Core.Utils {
 			catch (Exception) { }
 		}
 
+		/// <summary>
+		/// True while native decoding runs in decode worker processes: nothing this process
+		/// decodes can crash it then (a worker crash is attributed to its file directly), so
+		/// <see cref="Begin"/>/<see cref="End"/> skip their file writes.
+		/// </summary>
+		internal static volatile bool Suspended;
+
 		/// <summary>Records that this thread is about to process <paramref name="mediaFile"/>.</summary>
 		internal static void Begin(string phase, string mediaFile) {
+			if (Suspended)
+				return;
 			string? folder = journalFolder;
 			if (folder == null || shutdownCleared)
 				return;
@@ -96,6 +105,8 @@ namespace VDF.Core.Utils {
 
 		/// <summary>Marks this thread's current file as completed (crash-innocent).</summary>
 		internal static void End() {
+			if (Suspended)
+				return;
 			string? file = threadFile;
 			if (file == null)
 				return;

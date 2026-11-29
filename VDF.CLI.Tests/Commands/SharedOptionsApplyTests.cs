@@ -76,6 +76,16 @@ public class SharedOptionsApplyTests {
 		Assert.False(Apply(ScanAndCompareCommand.Build(), "--full-decode").FastAnalysisDecode);
 	}
 
+	// ---- --in-process-native ----
+
+	[Fact]
+	public void IsolateNativeDecoding_DefaultsOn_AndInProcessNativeTurnsItOff() {
+		Assert.True(Apply(ScanCommand.Build()).IsolateNativeDecoding);
+		Assert.True(Apply(CompareCommand.Build()).IsolateNativeDecoding);
+		Assert.False(Apply(ScanCommand.Build(), "--native-ffmpeg", "--in-process-native").IsolateNativeDecoding);
+		Assert.False(Apply(CompareCommand.Build(), "--in-process-native").IsolateNativeDecoding);
+	}
+
 	// ---- --combined-matching (#842) ----
 
 	[Fact]
