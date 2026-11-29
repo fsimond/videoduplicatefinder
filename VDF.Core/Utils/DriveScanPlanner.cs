@@ -35,6 +35,8 @@ namespace VDF.Core.Utils {
 		public List<FileEntry> Entries { get; } = new();
 		public DriveSpeedClass SpeedClass { get; set; } = DriveSpeedClass.Slow;
 		public int DegreeOfParallelism { get; set; } = 1;
+		/// <summary>The drive is a network share (classified Slow, but not a spinning disk of its own).</summary>
+		public bool IsNetwork { get; set; }
 		/// <summary>How the class was decided (override / probe / network / no candidate) — for the scan log.</summary>
 		public string ClassSource { get; set; } = string.Empty;
 	}
@@ -230,6 +232,7 @@ namespace VDF.Core.Utils {
 				}
 				if (isNetworkRoot(group.Root)) {
 					group.SpeedClass = DriveSpeedClass.Slow;
+					group.IsNetwork = true;
 					group.ClassSource = "network share";
 					continue;
 				}
@@ -380,6 +383,20 @@ namespace VDF.Core.Utils {
 			int fastShare = fastCount > 0 ? Math.Max(1, budget / fastCount) : budget;
 			foreach (DriveScanGroup group in groups)
 				group.DegreeOfParallelism = group.SpeedClass == DriveSpeedClass.Fast ? fastShare : Math.Min(hddCap, budget);
+		}
+
+		/// <summary>
+		/// For phases that read whole files from start to end (audio fingerprints, AI keyframes):
+		/// local slow drives read one file at a time. The HDD cap of the gather pass suits its short
+		/// reads at a few positions per file, but two whole files at once make a spinning disk seek
+		/// between them all the time: measured on a USB hard disk, 238 MB/s for one file against
+		/// 165-169 MB/s for two together. Network shares keep their cap (their latency, not seeking,
+		/// limits a single stream), and fast drives are unchanged.
+		/// </summary>
+		internal static void UseOneStreamOnLocalSlowDrives(IReadOnlyList<DriveScanGroup> groups) {
+			foreach (DriveScanGroup group in groups)
+				if (group.SpeedClass == DriveSpeedClass.Slow && !group.IsNetwork)
+					group.DegreeOfParallelism = 1;
 		}
 
 		/// <summary>UNC paths and drives the OS reports as network shares.</summary>

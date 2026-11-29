@@ -54,6 +54,26 @@ public class DriveScanPlannerTests {
 	}
 
 	[Fact]
+	public void WholeFilePhases_ReadOneFileAtATimeOnLocalHardDisks_Only() {
+		var groups = new[] {
+			Group(@"C:\", DriveSpeedClass.Fast),
+			Group(@"I:\", DriveSpeedClass.Slow),
+			Group(@"X:\", DriveSpeedClass.Slow),
+		};
+		DriveScanPlanner.ClassifyGroups(groups, NoOverrides, root => root == @"X:\", _ => 20.0, _ => null);
+		Assert.True(groups[1].SpeedClass == DriveSpeedClass.Slow && !groups[1].IsNetwork);
+		Assert.True(groups[2].IsNetwork);
+		groups[0].SpeedClass = DriveSpeedClass.Fast;
+		DriveScanPlanner.AssignParallelism(groups, maxDegreeOfParallelism: -1, hddMaxDegreeOfParallelism: 3, processorCount: 8);
+
+		DriveScanPlanner.UseOneStreamOnLocalSlowDrives(groups);
+
+		Assert.Equal(8, groups[0].DegreeOfParallelism); // SSD: unchanged
+		Assert.Equal(1, groups[1].DegreeOfParallelism); // local hard disk: one whole file at a time
+		Assert.Equal(3, groups[2].DegreeOfParallelism); // network share: keeps its cap
+	}
+
+	[Fact]
 	public void GlobalOne_MeansStrictlySerialEverywhere() {
 		var groups = new[] {
 			Group(@"C:\", DriveSpeedClass.Fast),
