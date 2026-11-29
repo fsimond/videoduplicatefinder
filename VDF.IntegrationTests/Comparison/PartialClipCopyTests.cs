@@ -67,9 +67,17 @@ public sealed class PartialClipCopyTests {
 		Assert.Contains(clip, after);
 		Assert.Contains(copy, after);
 
-		Task<string> ScanAsync(string dbName) {
+		// "scan" on its own fingerprints every video (no compare follows to do it), so a later
+		// compare-only run finds the clip from the cache.
+		await ScanAsync("db-split", "scan");
+		string compared = await ScanAsync("db-split", "compare");
+		Assert.Contains("Found 1 duplicate group(s), 3 total file(s).", compared);
+
+		Task<string> ScanAsync(string dbName, string command = "scan-and-compare") {
 			string db = Directory.CreateDirectory(Path.Combine(root, dbName)).FullName;
-			var args = new List<string> { "scan-and-compare", "--include", media, "--db", db, "--partial-clip-detection" };
+			var args = new List<string> { command, "--db", db, "--partial-clip-detection" };
+			if (command != "compare") // compare reads the database only
+				args.AddRange(new[] { "--include", media });
 			if (native)
 				args.Add("--native-ffmpeg");
 			return RunAsync(new ProcessStartInfo(cli!), args.ToArray());

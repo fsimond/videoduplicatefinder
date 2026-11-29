@@ -192,43 +192,9 @@ namespace VDF.Core {
 					}
 				}
 
-				try {
-					// Per-drive concurrency (#857): this phase reads WHOLE files off disk
-					// (GetDenseAiFrames decodes the full video), so it must respect the same
-					// per-drive caps as the gather pass. The previous flat global degree let
-					// every worker pile onto whatever drive the queue served next,
-					// seek-thrashing spinning disks and network shares.
-					List<DriveScanGroup> driveGroups = DriveScanPlanner.PartitionByDrive(videos);
-					int[][] groupIndexes = DriveScanPlanner.MapEntryIndexes(videos, driveGroups);
-					if (Settings.MaxDegreeOfParallelism == 1) {
-						// Documented promise: 1 = strictly one file at a time (drives sequential).
-						foreach (int[] indexes in groupIndexes)
-							foreach (int i in indexes) {
-								cancelationTokenSource.Token.ThrowIfCancellationRequested();
-								ProcessVideo(i);
-							}
-					}
-					else {
-						DriveScanPlanner.ClassifyGroups(driveGroups, Settings.DriveTypeOverrides,
-							DriveScanPlanner.IsNetworkRoot,
-							group => DriveScanPlanner.ProbeSeekLatencyMs(group.Entries),
-							DriveScanPlanner.QueryHasSeekPenalty);
-						DriveScanPlanner.AssignParallelism(driveGroups, Settings.MaxDegreeOfParallelism, Settings.HddMaxDegreeOfParallelism, Environment.ProcessorCount);
-						var driveTasks = new List<Task>(driveGroups.Count);
-						for (int g = 0; g < driveGroups.Count; g++) {
-							DriveScanGroup group = driveGroups[g];
-							int[] indexes = groupIndexes[g];
-							Logger.Instance.Info($"AI partial detection: drive '{group.Root}': {indexes.Length:N0} video(s), concurrency {group.DegreeOfParallelism} ({(group.SpeedClass == DriveSpeedClass.Fast ? "fast" : "slow")}, {group.ClassSource})");
-							driveTasks.Add(Task.Run(() => Parallel.ForEach(indexes, new ParallelOptions {
-								CancellationToken = cancelationTokenSource.Token,
-								MaxDegreeOfParallelism = group.DegreeOfParallelism
-							}, ProcessVideo)));
-						}
-						Task.WaitAll(driveTasks.ToArray());
-					}
-				}
-				catch (OperationCanceledException) { }
-				catch (AggregateException ae) when (ae.Flatten().InnerExceptions.All(e => e is OperationCanceledException)) { }
+				// Reads WHOLE files off disk (the keyframe stream decodes the full video), so it
+				// runs with the per-drive caps of the gather pass (#857).
+				RunPerDrive(videos, "AI partial detection", ProcessVideo);
 			}
 			// Keep-set = the whole database, NOT this scan's eligible videos: pruning to the
 			// eligible set wiped other libraries' records on every alternating scan, and even

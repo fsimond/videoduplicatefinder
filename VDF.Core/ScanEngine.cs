@@ -124,6 +124,12 @@ namespace VDF.Core {
 		// True between StartSearch beginning a log session and the chained StartCompare
 		// joining it; lets a standalone StartCompare open its own session instead.
 		bool compareIsChainedToSearch;
+		// Audio fingerprints are decoded from the whole file, so they wait for the compare that
+		// follows the scan: by then the visual pass has grouped the full duplicates, and only
+		// partial-clip candidates need one (see FingerprintPartialCandidates). Set for the
+		// gather pass of such a scan; "pending" hands the work to the next compare.
+		bool deferAudioFingerprints;
+		internal bool deferredAudioPending;
 
 		string T(string key, params object[] args) =>
 			LanguageService.Instance.Get(Settings.LanguageCode, key, args);
@@ -334,9 +340,18 @@ namespace VDF.Core {
 		/// concurrent <see cref="DatabaseUtils.SaveDatabase"/> calls race over the temp database
 		/// file (#803).
 		/// </param>
-		public async void StartSearch(bool searchAndCompare = true) {
+		/// <param name="compareFollows">
+		/// With <paramref name="searchAndCompare"/> false: the caller runs <see cref="StartCompare"/>
+		/// right after this search (the CLI's scan-and-compare). Like a chained compare, that lets
+		/// the audio fingerprints wait for the compare, which decodes them only for videos that
+		/// can still be part of a partial clip. A search on its own (the CLI's scan command)
+		/// fingerprints every video, so a later compare-only run has them.
+		/// </param>
+		public async void StartSearch(bool searchAndCompare = true, bool compareFollows = false) {
 			try {
 				PrepareSearch();
+				deferredAudioPending = false;
+				deferAudioFingerprints = Settings.EnablePartialClipDetection && (searchAndCompare || compareFollows);
 				SearchTimer.Start();
 				ElapsedTimer.Start();
 				Logger.Instance.BeginSession(T("Log.SessionScan"));
@@ -370,6 +385,8 @@ namespace VDF.Core {
 					unionEmbeddingStore?.Save(AllDatabasePaths());
 				}
 				Logger.Instance.Info(T("Log.FinishedGatheringHashes", SearchTimer.StopGetElapsedAndRestart()));
+				deferredAudioPending = deferAudioFingerprints && !cancelationTokenSource.IsCancellationRequested;
+				deferAudioFingerprints = false;
 				// Save before signaling completion: consumers (e.g. the CLI) may treat the
 				// event as "done" and exit the process, which previously killed this thread
 				// mid-write and left a torn ScannedFiles_new.db behind.
@@ -1105,7 +1122,7 @@ namespace VDF.Core {
 							}
 							if (hasAllInformation) {
 								// Thumbnails are cached but audio fingerprint might still be needed
-								if (NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling)) {
+								if (!deferAudioFingerprints && NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling)) {
 									string cachedAudioPath = entry.Path;
 									string audioStageLabel = T("Scan.Stage.AudioFingerprint");
 									ReportProgress(cachedAudioPath, audioStageLabel);
@@ -1232,8 +1249,9 @@ namespace VDF.Core {
 						}
 
 						// Audio fingerprint — videos only, only when enabled,
-						// skipped if already cached or flagged as having no audio track.
-						if (NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling)) {
+						// skipped if already cached or flagged as having no audio track,
+						// and left to the compare when it follows (deferAudioFingerprints).
+						if (!deferAudioFingerprints && NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling)) {
 							string audioPath = entry.Path;
 							string audioLabel = T("Scan.Stage.AudioFingerprint");
 							ReportProgress(audioPath, audioLabel);
@@ -2125,6 +2143,12 @@ namespace VDF.Core {
 		/// The comparison loop runs in parallel; grouping is applied sequentially afterward.
 		/// </summary>
 		internal void ScanForPartialDuplicates() {
+			if (deferredAudioPending) {
+				deferredAudioPending = false;
+				FingerprintPartialCandidates();
+				if (cancelationTokenSource.IsCancellationRequested)
+					return;
+			}
 			Logger.Instance.Info("Partial clip detection: building fingerprint index...");
 
 			// Collect eligible videos: not an image, has a usable fingerprint, not already grouped.
@@ -2132,10 +2156,7 @@ namespace VDF.Core {
 			// at 100% and produce meaningless partial-clip groups. Older scan databases written
 			// before this check may still contain all-zero fingerprints, so filter at read time.
 			var (videos, existingGroups) = SelectPartialCandidates(DatabaseUtils.Database
-				.Where(e => !e.invalid && !e.IsImage &&
-						!e.Flags.Has(EntryFlags.SilentAudioTrack) &&
-						e.AudioFingerprint != null && e.AudioFingerprint.Length >= 2 &&
-						!IsSilentFingerprint(e.AudioFingerprint)));
+				.Where(e => !e.invalid && !e.IsImage && HasUsableAudioFingerprint(e)));
 
 			if (videos.Count < 2) {
 				Logger.Instance.Info("Partial clip detection: fewer than 2 eligible videos, skipping.");
@@ -2191,8 +2212,10 @@ namespace VDF.Core {
 		/// that way joins the existing group. With no folder rule one member per group (the
 		/// longest, path order on ties) is enough, since its full copies match the same clips;
 		/// the folder gate runs per pair, so with a folder rule every member stays a candidate.
+		/// Members <paramref name="preferred"/> accepts stand in first, so the deferred audio pass
+		/// picks a member that already has a fingerprint instead of reading another one.
 		/// </summary>
-		(List<FileEntry> Videos, Dictionary<int, Guid> ExistingGroups) SelectPartialCandidates(IEnumerable<FileEntry> usable) {
+		(List<FileEntry> Videos, Dictionary<int, Guid> ExistingGroups) SelectPartialCandidates(IEnumerable<FileEntry> usable, Func<FileEntry, bool>? preferred = null) {
 			StringComparer pathComparer = CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 			var groupOf = new Dictionary<string, Guid>(pathComparer);
 			foreach (DuplicateItem d in Duplicates)
@@ -2213,7 +2236,8 @@ namespace VDF.Core {
 			var sourceGroup = new Dictionary<FileEntry, Guid>(ReferenceEqualityComparer.Instance);
 			foreach (var (group, members) in membersByGroup) {
 				var ordered = members
-					.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
+					.OrderByDescending(e => preferred?.Invoke(e) == true)
+					.ThenByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
 					.ThenBy(e => e.Path, StringComparer.Ordinal);
 				foreach (FileEntry member in everyMember ? ordered : ordered.Take(1)) {
 					candidates.Add(member);
