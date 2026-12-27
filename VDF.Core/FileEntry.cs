@@ -133,6 +133,10 @@ namespace VDF.Core {
 		internal bool[]? compareEmbeddingValid;
 		[MemoryPackIgnore]
 		internal int compareIndex;
+		// ForNextFullSecond with its own compareGray and comparePHashes, for comparing this video
+		// with those just past that second. Null when there are no such samples.
+		[MemoryPackIgnore]
+		internal FileEntry? compareNextSecond;
 
 		[MemoryPackIgnore]
 		internal bool IsImage {
@@ -203,6 +207,38 @@ namespace VDF.Core {
 				durationSeconds = maxSamplingDurationSeconds.Value;
 			return durationSeconds * position;
 		}
+
+		/// <summary>
+		/// How close to a full second a video must end to be sampled for that length as well. Most
+		/// copies differ by less: a remux by milliseconds, a re-encode by a frame or a bit of audio.
+		/// Every further tenth of a second would have another tenth of all videos sampled twice.
+		/// </summary>
+		internal static readonly TimeSpan NextSecondMargin = TimeSpan.FromSeconds(0.25);
+
+		/// <summary>
+		/// This video as if it lasted until its next full second, or null when it ends too far from
+		/// it. Copies of 10.98 s and 11.02 s count as 10 s and 11 s, which puts their samples up to a
+		/// second apart. The shorter one is therefore sampled for 11 s as well, and compared that way
+		/// with the videos that count as 11 s. The result shares this entry's stored samples, but
+		/// not its flags: whether it could be sampled says nothing about this video.
+		/// </summary>
+		internal FileEntry? ForNextFullSecond(double maxSamplingDurationSeconds) {
+			if (IsImage || mediaInfo?.ExactDuration is not { } exactDuration)
+				return null;
+			TimeSpan nextSecond = mediaInfo.Duration + TimeSpan.FromSeconds(1);
+			if (nextSecond - exactDuration > NextSecondMargin)
+				return null;
+			// Sampling stops at the limit for both lengths: the samples would be the same.
+			if (maxSamplingDurationSeconds > 0d && mediaInfo.Duration.TotalSeconds >= maxSamplingDurationSeconds)
+				return null;
+			return new FileEntry {
+				_Path = _Path,
+				mediaInfo = new MediaInfo { Duration = nextSecond, Streams = mediaInfo.Streams },
+				grayBytes = grayBytes,
+				PHashes = PHashes,
+			};
+		}
+
 		public override bool Equals(object? obj) =>
 			obj is FileEntry entry &&
 			Path.Equals(entry.Path, CoreUtils.IsWindows ?

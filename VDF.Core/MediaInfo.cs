@@ -16,6 +16,7 @@
 
 using System;
 using MemoryPack;
+using VDF.Core.Utils;
 
 namespace VDF.Core {
 
@@ -25,8 +26,31 @@ namespace VDF.Core {
 		[MemoryPackOrder(0)]
 		public StreamInfo[] Streams { get; set; }
 
+		/// <summary>
+		/// The length in whole seconds: what is shown, sorted by and tested for equality, and what
+		/// the sample positions are a share of. Copies often differ by a few hundredths; cut to
+		/// whole seconds they are sampled at the same moments.
+		/// </summary>
 		[MemoryPackOrder(1)]
 		public TimeSpan Duration { get; set; }
+
+		/// <summary>
+		/// The length as the container states it: zero when it states none, null for entries probed
+		/// before this was kept (the next scan probes those once more). It tells which videos end
+		/// just before a full second, see <see cref="FileEntry.ForNextFullSecond"/>.
+		/// </summary>
+		[MemoryPackOrder(2)]
+		public TimeSpan? ExactDuration { get; set; }
+
+		/// <summary>
+		/// Sets both lengths from the seconds FFmpeg reports. It counts in microseconds; rounding
+		/// to those gives the native reader and the ffprobe reader the same value to the tick.
+		/// </summary>
+		internal void SetDuration(double seconds) {
+			TimeSpan exact = TimeSpan.FromMicroseconds(Math.Round(seconds * 1_000_000d));
+			ExactDuration = exact;
+			Duration = exact.TrimMiliseconds();
+		}
 
 		[MemoryPackable(GenerateType.VersionTolerant)]
 		public partial class StreamInfo {

@@ -79,4 +79,17 @@ public class NeedsVideoSamplingTests {
 		CacheAll(entry);
 		Assert.True(FfmpegEngine.NeedsVideoSampling(entry, Positions, 30, null));
 	}
+
+	[Fact]
+	public void VideoEndingJustBeforeAFullSecond_NeedsTheSamplesForThatLengthOnce() {
+		var entry = Entry();
+		entry.mediaInfo!.SetDuration(100.9);
+		CacheAll(entry);
+		Assert.True(FfmpegEngine.NeedsVideoSampling(entry, Positions, 0, null));
+
+		FileEntry next = entry.ForNextFullSecond(0)!;
+		CacheAll(next);
+		next.grayBytes[next.GetGrayBytesIndex(Positions[2], 0)] = null; // tried, but not readable
+		Assert.False(FfmpegEngine.NeedsVideoSampling(entry, Positions, 0, null));
+	}
 }

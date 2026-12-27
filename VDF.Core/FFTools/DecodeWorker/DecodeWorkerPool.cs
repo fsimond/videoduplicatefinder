@@ -149,11 +149,12 @@ namespace VDF.Core.FFTools.DecodeWorker {
 			TimeSpan.FromSeconds(30) + TimeSpan.FromMilliseconds((double)VideoStreamDecoder.DefaultPositionTimeoutMs * Math.Max(1, positions));
 
 		/// <summary>
-		/// Probe (when <paramref name="probe"/>) and sample <paramref name="positions"/> natively in a
-		/// worker. <paramref name="cachedKeys"/> are positions already sampled; <paramref name="wantRgb"/>
+		/// Probe (when <paramref name="info"/> is null) and sample <paramref name="positions"/> natively
+		/// in a worker, for the next full second as well where <see cref="FileEntry.ForNextFullSecond"/>
+		/// applies. <paramref name="cachedKeys"/> are positions already sampled; <paramref name="wantRgb"/>
 		/// also returns the 224x224 embedding frame of every position.
 		/// </summary>
-		internal WorkerSampleResult? ProbeAndSample(string path, bool probe, double durationSeconds, List<float> positions,
+		internal WorkerSampleResult? ProbeAndSample(string path, MediaInfo? info, List<float> positions,
 			double maxSamplingDurationSeconds, IReadOnlyCollection<double> cachedKeys, bool wantRgb, bool extendedLogging, out WorkerOutcome outcome) {
 			var config = DecodeConfig.Current(extendedLogging);
 			return Run(path, w => {
@@ -161,8 +162,9 @@ namespace VDF.Core.FFTools.DecodeWorker {
 				config.Write(w);
 				w.Write(path);
 				w.Write(maxSamplingDurationSeconds);
-				w.Write(probe);
-				w.Write(durationSeconds);
+				w.Write(info == null);
+				w.Write(info?.Duration.Ticks ?? 0);
+				w.Write(info?.ExactDuration?.Ticks ?? -1);
 				w.Write(positions.Count);
 				foreach (float p in positions)
 					w.Write(p);
@@ -175,9 +177,9 @@ namespace VDF.Core.FFTools.DecodeWorker {
 					Status = (SampleStatus)r.ReadByte(),
 					FailureCategory = (FfmpegErrorCategory)r.ReadInt32(),
 				};
-				byte[]? info = ReadBytes(r);
-				if (info != null)
-					result.MediaInfo = MemoryPackSerializer.Deserialize<MediaInfo>(info);
+				byte[]? probed = ReadBytes(r);
+				if (probed != null)
+					result.MediaInfo = MemoryPackSerializer.Deserialize<MediaInfo>(probed);
 				for (int i = ReadCount(r); i > 0; i--)
 					result.Gray.Add((r.ReadDouble(), ReadBytes(r)));
 				for (int i = ReadCount(r); i > 0; i--) {

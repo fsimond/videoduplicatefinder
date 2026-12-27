@@ -146,7 +146,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 			string path = reader.ReadString();
 			double maxSamplingDurationSeconds = reader.ReadDouble();
 			bool probe = reader.ReadBoolean();
-			double durationSeconds = reader.ReadDouble();
+			long durationTicks = reader.ReadInt64(), exactDurationTicks = reader.ReadInt64();
 			var positions = new List<float>();
 			for (int i = ReadCount(reader); i > 0; i--)
 				positions.Add(reader.ReadSingle());
@@ -170,7 +170,11 @@ namespace VDF.Core.FFTools.DecodeWorker {
 					}
 				}
 				else
-					entry.mediaInfo = new MediaInfo { Duration = TimeSpan.FromSeconds(durationSeconds), Streams = Array.Empty<MediaInfo.StreamInfo>() };
+					entry.mediaInfo = new MediaInfo {
+						Duration = TimeSpan.FromTicks(durationTicks),
+						ExactDuration = exactDurationTicks < 0 ? null : TimeSpan.FromTicks(exactDurationTicks),
+						Streams = Array.Empty<MediaInfo.StreamInfo>(),
+					};
 
 				if (result.Status == SampleStatus.Ok) {
 					// Cached positions: present in the dictionary so the batch skips them.
@@ -180,6 +184,15 @@ namespace VDF.Core.FFTools.DecodeWorker {
 					if (!FfmpegEngine.TrySampleNative(entry, positions, maxSamplingDurationSeconds, sink, decoder, out FfmpegErrorCategory category)) {
 						result.Status = SampleStatus.SampleFailed;
 						result.FailureCategory = category;
+					}
+					else if (FfmpegEngine.NeedsNextSecondSamples(entry, positions, maxSamplingDurationSeconds)) {
+						// As much to decode as before: the time limit starts anew.
+						lock (writeLock) {
+							writer.Write((byte)FrameKind.Progress);
+							writer.Write(0.5d);
+							writer.Flush();
+						}
+						FfmpegEngine.SampleNextSecondNative(entry, positions, maxSamplingDurationSeconds, decoder);
 					}
 					foreach (var (key, gray) in entry.grayBytes)
 						if (!cachedKeys.Contains(key))

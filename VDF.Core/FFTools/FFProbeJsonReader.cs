@@ -142,27 +142,18 @@ namespace VDF.Core.FFTools {
 			}
 
 			var info = new MediaInfo {
-				Streams = new MediaInfo.StreamInfo[streams.Count]
+				Streams = new MediaInfo.StreamInfo[streams.Count],
+				ExactDuration = TimeSpan.Zero, // probed; stays zero when the container states no length
 			};
 
 			if (format.TryGetValue("duration", out var durationObj) && durationObj is string durationStr) {
-				/*
-				 * Trim miliseconds here as we would have done it later anyway.
-				 * Reasons are:
-				 * - More user friendly
-				 * - Allows an improved check against equality
-				 * Cons are:
-				 * - Not 100% accurate if you consider a difference of e.g. 2 miliseconds makes a duplicate no longer a duplicate
-				 * - Breaking change at the moment of implementation as it doesn't apply to already scanned files
-				 */
-
 				// FFprobe typically returns duration as seconds with decimals (e.g. "3.456000").
 				// TimeSpan.TryParse may interpret that as days or fail depending on culture/settings.
 				if (double.TryParse(durationStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds >= 0) {
-					info.Duration = TimeSpan.FromSeconds(seconds).TrimMiliseconds();
+					info.SetDuration(seconds);
 				}
 				else if (TimeSpan.TryParse(durationStr, CultureInfo.InvariantCulture, out var ts)) {
-					info.Duration = ts.TrimMiliseconds();
+					info.SetDuration(ts.TotalSeconds);
 				}
 			}
 
