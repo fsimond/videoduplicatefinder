@@ -152,20 +152,35 @@ public sealed class UnreadableFramesTests : IDisposable {
 	/// </summary>
 	[Fact]
 	public void DamagedFiles_DoNotConnectDifferentVideos() {
-		var engine = NewEngine();
-		(string Name, int[] Frames)[] videos = [
-			("start-missing.mp4", [0, 2, 3]), ("cut-1.mp4", [1, 2, 0]), ("cut-2.mp4", [1, 2, 0]), ("good.mp4", [1, 2, 3]), ("other.mp4", [1, 2, 9])];
+		ScanInEveryOrder(NewEngine(), [
+			("start-missing.mp4", [0, 2, 3]), ("cut-1.mp4", [1, 2, 0]), ("cut-2.mp4", [1, 2, 0]), ("good.mp4", [1, 2, 3]), ("other.mp4", [1, 2, 9])],
+			(groups, order) => {
+				Assert.True(groups["good.mp4"] == groups["start-missing.mp4"], order);
+				Assert.True(groups["cut-1.mp4"] == groups["cut-2.mp4"], order);
+				Assert.True(groups["good.mp4"] != groups.GetValueOrDefault("other.mp4"), order);
+			});
+	}
+
+	/// <summary>
+	/// The same when two damaged files are matched first: the complete file that joins them represents the group from
+	/// then on. By the damaged one before it, the other video would still get in.
+	/// </summary>
+	[Fact]
+	public void CompleteFileThatJoinsLater_RepresentsTheGroup() {
+		ScanInEveryOrder(NewEngine(frames: 6), [
+			("damaged.mp4", [1, 2, 3, 0, 0, 7]), ("good.mp4", [1, 2, 3, 4, 5, 6]), ("cut.mp4", [1, 2, 3, 4, 5, 0]), ("other.mp4", [1, 2, 3, 4, 5, 9])],
+			(groups, order) => Assert.True(groups.GetValueOrDefault("good.mp4") != groups.GetValueOrDefault("other.mp4"), order));
+	}
+
+	/// <param name="check">Gets the group of each file in the results, and the order of the files to name it in a failure.</param>
+	void ScanInEveryOrder(ScanEngine engine, (string Name, int[] Frames)[] videos, Action<Dictionary<string, Guid>, string> check) {
 		foreach (int[] order in Orders(videos.Length)) {
 			foreach (int i in order)
 				AddVideo(videos[i].Name, videos[i].Frames);
 
 			engine.ScanForDuplicates();
 
-			var groups = engine.Duplicates.ToDictionary(d => Path.GetFileName(d.Path), d => d.GroupId);
-			string files = string.Join(", ", order.Select(i => videos[i].Name));
-			Assert.True(groups["good.mp4"] == groups["start-missing.mp4"], files);
-			Assert.True(groups["cut-1.mp4"] == groups["cut-2.mp4"], files);
-			Assert.True(groups["good.mp4"] != groups.GetValueOrDefault("other.mp4"), files);
+			check(engine.Duplicates.ToDictionary(d => Path.GetFileName(d.Path), d => d.GroupId), string.Join(", ", order.Select(i => videos[i].Name)));
 			Dispose();
 		}
 
