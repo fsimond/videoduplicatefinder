@@ -108,7 +108,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<bool> NativeFfmpeg = new("--native-ffmpeg") {
-			Description = "Use native FFmpeg bindings instead of the CLI wrapper."
+			Description = "Decode with FFmpeg's libraries instead of starting the FFmpeg program for every frame, which often takes several times as long. On by default; where the libraries (a shared build of FFmpeg) are missing, the program is used. --native-ffmpeg false always uses the program."
 		};
 
 		internal static readonly Option<bool> FullDecode = new("--full-decode") {
@@ -120,7 +120,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<bool> InProcessNative = new("--in-process-native") {
-			Description = "With --native-ffmpeg: decode inside the vdf-cli process instead of in decode worker processes. Workers keep a decoder crash on a broken file from ending the whole run."
+			Description = "Run FFmpeg's libraries inside the vdf-cli process instead of in decode worker processes. Workers keep a decoder crash on a broken file from ending the whole run."
 		};
 
 		internal static readonly Option<FFHardwareAccelerationMode> HardwareAccel = new("--hardware-accel") {
@@ -129,7 +129,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<string?> CustomFfArgs = new("--ff-args") {
-			Description = "Additional custom FFmpeg arguments."
+			Description = "Additional custom FFmpeg arguments. Only the FFmpeg program takes them, so it decodes all files unless --native-ffmpeg is given as well."
 		};
 
 		internal static readonly Option<bool> IncludeNonExistingFiles = new("--include-non-existing") {
@@ -236,7 +236,6 @@ namespace VDF.CLI.Commands {
 			// mistaken for "unset" (avoids the 0-sentinel overload the #804 remap has).
 			if (r.GetResult(PhashSampleRatio) != null)
 				s.PHashRequiredMatchingSampleRatio = (float)Math.Clamp(r.GetValue(PhashSampleRatio), 0.01d, 1d);
-			if (r.GetResult(NativeFfmpeg) != null) s.UseNativeFfmpegBinding = r.GetValue(NativeFfmpeg);
 			if (r.GetResult(FullDecode) is { Implicit: false }) s.FastAnalysisDecode = !r.GetValue(FullDecode);
 			else if (r.GetResult(FastAnalysisDecode) is { Implicit: false }) s.FastAnalysisDecode = r.GetValue(FastAnalysisDecode);
 			if (r.GetResult(InProcessNative) != null) s.IsolateNativeDecoding = !r.GetValue(InProcessNative);
@@ -247,6 +246,9 @@ namespace VDF.CLI.Commands {
 
 			var ffArgs = r.GetValue(CustomFfArgs);
 			if (ffArgs != null) s.CustomFFArguments = ffArgs;
+			// Decoding with FFmpeg's libraries would silently ignore custom arguments.
+			if (r.GetResult(NativeFfmpeg) is { Implicit: false }) s.UseNativeFfmpegBinding = r.GetValue(NativeFfmpeg);
+			else if (!string.IsNullOrWhiteSpace(s.CustomFFArguments)) s.UseNativeFfmpegBinding = false;
 
 			if (r.GetResult(CheckpointInterval) != null) s.DatabaseCheckpointIntervalMinutes = r.GetValue(CheckpointInterval);
 			if (r.GetResult(IncludeNonExistingFiles) != null) s.IncludeNonExistingFiles = r.GetValue(IncludeNonExistingFiles);

@@ -57,6 +57,23 @@ public class FfmpegLogCaptureIntegrationTests {
 			FfmpegErrorClassifier.Categorize(diagnostics));
 	}
 
+	/// <summary>
+	/// A decoder with several threads reports damage from those, not from the thread that asked for the frame.
+	/// The messages must still end up where the failure is logged.
+	/// </summary>
+	[SkippableFact]
+	public void NativeDecode_OfCorruptStream_CapturesWhatTheDecodersOwnThreadsSay() {
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		Skip.If(_fixture.H264_FullyCorrupted == null, "corrupted H.264 fixture not generated");
+
+		using var decoder = new VideoStreamDecoder(_fixture.H264_FullyCorrupted!);
+		FfmpegLogCapture.Clear(); // opening the file reports something as well, from this thread
+		Assert.False(decoder.TryDecodeFrame(out _, TimeSpan.FromSeconds(1)));
+
+		// Reading the packets reports that they are broken too, but these are the words of the decoder.
+		Assert.Contains("Error splitting the input into NAL units", FfmpegLogCapture.GetRecent());
+	}
+
 	[SkippableFact]
 	public unsafe void SuccessfulNativeDecode_LeavesNoCapturedErrors() {
 		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");

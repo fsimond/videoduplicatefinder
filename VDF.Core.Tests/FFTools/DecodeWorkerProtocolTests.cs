@@ -17,6 +17,7 @@
 using System.IO.Pipes;
 using VDF.Core.FFTools;
 using VDF.Core.FFTools.DecodeWorker;
+using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 
 namespace VDF.Core.Tests.FFTools;
@@ -39,6 +40,8 @@ public sealed class DecodeWorkerProtocolTests : IDisposable {
 		FfmpegEngine.CustomFFArguments = customArguments;
 		FfmpegEngine.FastAnalysisDecode = fastAnalysisDecode;
 		DecodeWorkerPool.ConfigureLauncher(null);
+		FFmpegHelper.TestOverrideLibrariesExist = null;
+		VideoStreamDecoder.FilesInAllWorkers = 0;
 	}
 
 	/// <summary>Runs the worker loop on in-process pipes; returns the client ends and the loop's task.</summary>
@@ -101,7 +104,50 @@ public sealed class DecodeWorkerProtocolTests : IDisposable {
 	}
 
 	[Fact]
+	public void DecodeConfig_ReachesTheWorker() {
+		var sent = new DecodeConfig(FFHardwareAccelerationMode.d3d11va, "-vf hflip", FastAnalysisDecode: true, ExtendedLogging: true, FilesAtOnce: 7);
+		var stream = new MemoryStream();
+		sent.Write(new BinaryWriter(stream));
+		stream.Position = 0;
+
+		DecodeConfig received = DecodeConfig.Read(new BinaryReader(stream));
+		received.Apply();
+
+		Assert.Equal(sent, received);
+		Assert.Equal(stream.Length, stream.Position);
+		Assert.Equal((FFHardwareAccelerationMode.d3d11va, "-vf hflip", true, 7),
+			(FfmpegEngine.HardwareAccelerationMode, FfmpegEngine.CustomFFArguments, FfmpegEngine.FastAnalysisDecode, VideoStreamDecoder.FilesInAllWorkers));
+	}
+
+	/// <summary>
+	/// A broken file can take a process down that decodes it natively, so this is on by default only where
+	/// workers can do it: in the GUI, the CLI and the web app, which call this method first thing.
+	/// </summary>
+	[Fact]
+	public void NativeDecoding_IsOnByDefault_WhereWorkersCanDoIt() {
+		DecodeWorkerPool.ConfigureLauncher(null);
+		Assert.False(new Settings().UseNativeFfmpegBinding);
+
+		DecodeWorkerPool.ConfigureLauncher("vdf-worker-under-test");
+		Assert.True(new Settings() is { UseNativeFfmpegBinding: true, IsolateNativeDecoding: true });
+	}
+
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public void ApplyDecodeSettings_WithoutTheLibraries_LeavesItToTheProgram(bool isolate) {
+		DecodeWorkerPool.ConfigureLauncher("vdf-worker-under-test");
+		FFmpegHelper.TestOverrideLibrariesExist = false;
+
+		FfmpegEngine.ApplyDecodeSettings(new Settings { UseNativeFfmpegBinding = true, IsolateNativeDecoding = isolate });
+
+		Assert.Null(FfmpegEngine.DecodeWorkers);
+		Assert.False(FfmpegEngine.UseNativeBinding);
+	}
+
+	[Fact]
 	public void ApplyDecodeSettings_IsolatesNativeDecoding_OnlyWhenWorkersCanStart() {
+		FFmpegHelper.TestOverrideLibrariesExist = true;
 		var settings = new Settings { UseNativeFfmpegBinding = true, IsolateNativeDecoding = true };
 
 		DecodeWorkerPool.ConfigureLauncher(null); // frontend without worker support (tests, other hosts)

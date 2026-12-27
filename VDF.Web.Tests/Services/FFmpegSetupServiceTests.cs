@@ -13,11 +13,13 @@
 //     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
 // */
 //
-// The Web UI's half of "native binding on, but the FFmpeg is another version": said on the scan
-// page with the way out, and gone again once it no longer applies.
+// The Web UI's half of "native binding on, but FFmpeg's libraries are missing or another version": the
+// scan page says that scans take longer than they could and offers the download, until it no longer applies.
 
 using Bunit;
 using Microsoft.Extensions.DependencyInjection;
+using VDF.Core;
+using VDF.Core.AI;
 using VDF.Core.FFTools;
 using VDF.Core.FFTools.FFmpegNative;
 using VDF.Web.Services;
@@ -28,35 +30,39 @@ public class FFmpegSetupServiceTests {
 
 	internal static readonly NativeLibraryMismatch Ffmpeg8 = new(62, 63, Path.Combine(Path.GetTempPath(), "old-vdf", "bin"));
 
-	[Fact]
-	public void NativeBindingWithAnotherFfmpeg_SaysWhichAndOffersTheDownload() {
-		var setup = new FFmpegSetupService(() => true, () => Ffmpeg8, inDocker: () => false);
-
+	static FFmpegSetupService Setup(bool nativeBinding = true, bool librariesExist = false, NativeLibraryMismatch? mismatch = null, bool canDownload = true) {
+		var setup = new FFmpegSetupService(() => nativeBinding, () => librariesExist, () => mismatch, () => canDownload);
 		setup.CheckNativeBinding();
-
-		Assert.Contains(Ffmpeg8.Folder, setup.NativeMismatchMessage);
-		Assert.Contains("FFmpeg 8", setup.NativeMismatchMessage);
-		Assert.Contains("FFmpeg 9", setup.NativeMismatchMessage);
-		Assert.Contains("turn off the native FFmpeg binding", setup.NativeMismatchMessage);
-		Assert.Equal("FFmpeg 9", setup.NativeBindingNeeds);
-		// Offered wherever a build is published (Windows and Linux), never pretended elsewhere.
-		Assert.Equal(FfmpegDownloader.GetDownloadPlans().Count > 0, setup.CanDownloadForNativeBinding);
+		return setup;
 	}
 
 	[Fact]
-	public void InDocker_NoDownload_TheImageIsTheWayOut() {
-		var setup = new FFmpegSetupService(() => true, () => Ffmpeg8, inDocker: () => true);
+	public void AnotherFfmpeg_IsNamed_AndTheWaysOut() {
+		string hint = Setup(mismatch: Ffmpeg8).NativeBindingHint!;
 
-		setup.CheckNativeBinding();
-
-		Assert.False(setup.CanDownloadForNativeBinding);
-		Assert.Contains("image", setup.NativeMismatchMessage);
+		Assert.Contains(Ffmpeg8.Folder, hint);
+		Assert.Contains("FFmpeg 8", hint);
+		Assert.Contains("Download FFmpeg 9 here", hint);
+		Assert.Contains("turn off the native FFmpeg binding", hint);
+		Assert.Equal("FFmpeg 9", FFmpegSetupService.NativeBindingNeeds);
 	}
 
 	[Fact]
-	public void TurningTheBindingOff_ClearsTheNotice() {
+	public void WithoutAnyLibraries_ItSaysSo() =>
+		Assert.StartsWith("FFmpeg's libraries were not found. So every frame starts the FFmpeg program instead.", Setup().NativeBindingHint);
+
+	[Fact]
+	public void WhenNothingCanOrHasToBeDone_ThereIsNoHint() {
+		Assert.Null(Setup(librariesExist: true).NativeBindingHint);
+		Assert.Null(Setup(nativeBinding: false).NativeBindingHint);
+		// Docker and macOS: nothing to download here, so only the log says that scans take longer.
+		Assert.Null(Setup(canDownload: false).NativeBindingHint);
+	}
+
+	[Fact]
+	public void TurningTheBindingOff_ClearsTheHint() {
 		bool native = true;
-		var setup = new FFmpegSetupService(() => native, () => Ffmpeg8, inDocker: () => false);
+		var setup = new FFmpegSetupService(() => native, () => false, () => Ffmpeg8, () => true);
 		setup.CheckNativeBinding();
 		int changes = 0;
 		setup.StateChanged += () => changes++;
@@ -64,17 +70,18 @@ public class FFmpegSetupServiceTests {
 		native = false;
 		setup.CheckNativeBinding();
 
-		Assert.Null(setup.NativeMismatchMessage);
+		Assert.Null(setup.NativeBindingHint);
 		Assert.Equal(1, changes);
 		setup.CheckNativeBinding(); // nothing new: no re-render
 		Assert.Equal(1, changes);
 	}
 
+	/// <summary>The libraries only make scans faster: when their download fails, scans go on as before.</summary>
 	[Fact]
-	public void TheRightFfmpeg_IsNoNotice() {
-		var setup = new FFmpegSetupService(() => true, () => null, inDocker: () => false);
-		setup.CheckNativeBinding();
-		Assert.Null(setup.NativeMismatchMessage);
+	public void FailedDownload_DoesNotKeepFromScanning_IfFfmpegIsThere() {
+		var setup = Setup();
+		setup.State = FFmpegSetupState.Failed;
+		Assert.Equal(ScanEngine.FFmpegExists && ScanEngine.FFprobeExists, setup.IsReady);
 	}
 }
 
@@ -82,11 +89,12 @@ public class FFmpegSetupServiceTests {
 public sealed class ScanPageNativeNoticeTests : BunitContext {
 
 	readonly ScanService scan;
+	readonly TaskCompletionSource download = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
 	public ScanPageNativeNoticeTests() {
 		WebSettingsService.TestOverrideSettingsPath = Path.Combine(Path.GetTempPath(), $"VDF.WebTests.{Guid.NewGuid():N}.json");
 		var webSettings = new WebSettingsService();
-		scan = new ScanService(webSettings);
+		scan = new ScanService(webSettings) { DownloadAiComponents = _ => download.Task };
 		Services.AddSingleton(webSettings);
 		Services.AddSingleton(scan);
 		JSInterop.Mode = JSRuntimeMode.Loose;
@@ -95,32 +103,36 @@ public sealed class ScanPageNativeNoticeTests : BunitContext {
 	protected override void Dispose(bool disposing) {
 		base.Dispose(disposing);
 		scan.Dispose();
+		AiComponents.TestAiFolder.Value = null;
 		WebSettingsService.TestOverrideSettingsPath = null;
 	}
 
-	[Fact]
-	public void ScanPage_TellsAndOffersTheMatchingDownload() {
-		scan.Settings.UseNativeFfmpegBinding = true;
-		Services.AddSingleton(new FFmpegSetupService(() => scan.Settings.UseNativeFfmpegBinding,
-			() => FFmpegSetupServiceTests.Ffmpeg8, inDocker: () => false));
-
-		var page = Render<VDF.Web.Components.Pages.Index>();
-
-		var banner = page.Find(".native-mismatch");
-		Assert.Contains("cannot start", banner.TextContent);
-		Assert.Contains("FFmpeg 8", banner.TextContent);
-		if (FfmpegDownloader.GetDownloadPlans().Count > 0)
-			Assert.Equal("Download FFmpeg 9", banner.QuerySelector("button")!.TextContent);
+	IRenderedComponent<VDF.Web.Components.Pages.Index> RenderScanPage(bool nativeBinding) {
+		scan.Settings.UseNativeFfmpegBinding = nativeBinding;
+		Services.AddSingleton(new FFmpegSetupService(() => scan.Settings.UseNativeFfmpegBinding, () => false, () => FFmpegSetupServiceTests.Ffmpeg8, () => true));
+		return Render<VDF.Web.Components.Pages.Index>();
 	}
 
 	[Fact]
-	public void ScanPage_NativeBindingOff_NoNotice() {
-		scan.Settings.UseNativeFfmpegBinding = false;
-		Services.AddSingleton(new FFmpegSetupService(() => scan.Settings.UseNativeFfmpegBinding,
-			() => FFmpegSetupServiceTests.Ffmpeg8, inDocker: () => false));
+	public async Task ScanPage_OffersTheDownload_ButNotDuringAScan() {
+		var page = RenderScanPage(nativeBinding: true);
 
-		var page = Render<VDF.Web.Components.Pages.Index>();
+		var hint = page.Find(".native-hint");
+		Assert.Contains("Scans could be much faster", hint.TextContent);
+		Assert.Contains("FFmpeg 8", hint.TextContent);
+		Assert.Equal("Download FFmpeg 9", hint.QuerySelector("button")!.TextContent);
 
-		Assert.Empty(page.FindAll(".native-mismatch"));
+		// The download would replace files that a scan is using. This one only gets to the AI components.
+		AiComponents.TestAiFolder.Value = Path.Combine(Path.GetTempPath(), $"VDF.WebTests.{Guid.NewGuid():N}");
+		scan.Settings.UseAiMatching = true;
+		Task start = scan.StartScanAndCompare();
+		page.WaitForAssertion(() => Assert.Empty(page.FindAll(".native-hint")));
+		scan.Stop();
+		download.SetResult();
+		await start.WaitAsync(TimeSpan.FromSeconds(10));
+		page.WaitForAssertion(() => Assert.Single(page.FindAll(".native-hint")));
 	}
+
+	[Fact]
+	public void ScanPage_NativeBindingOff_NoHint() => Assert.Empty(RenderScanPage(nativeBinding: false).FindAll(".native-hint"));
 }

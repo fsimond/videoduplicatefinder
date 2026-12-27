@@ -256,7 +256,7 @@ namespace VDF.GUI.Data {
 		public bool UseNativeFfmpegBinding {
 			get;
 			set => this.RaiseAndSetIfChanged(ref field, value);
-		}
+		} = true;
 		[JsonPropertyName("CustomFFArguments")]
 		public string CustomFFArguments {
 			get;

@@ -79,6 +79,9 @@ namespace VDF.Core.FFTools.DecodeWorker {
 					error = "the worker process did not start";
 					return null;
 				}
+				// Other programs go first, as they do before VDF itself during a scan. Not Idle, like the
+				// FFmpeg program: a worker has time limits, and gets no second run at a higher priority.
+				FFToolsUtils.SetChildPriority(process, ProcessPriorityClass.BelowNormal);
 				var client = new DecodeWorkerClient(process);
 				bool timedOut = false;
 				using (new Timer(_ => { timedOut = true; client.Kill(); }, null, handshakeTimeout, Timeout.InfiniteTimeSpan)) {

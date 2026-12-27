@@ -32,13 +32,16 @@ namespace VDF.Core.FFTools.FFmpegNative {
 	internal sealed record NativeLibraryMismatch(int FoundAvcodecMajor, int NeededAvcodecMajor, string Folder) {
 		public string Found => Describe(FoundAvcodecMajor);
 		public string Needed => Describe(NeededAvcodecMajor);
-		static string Describe(int avcodecMajor) {
+		internal static string Describe(int avcodecMajor) {
 			int ffmpegMajor = FfmpegDownloader.MapToFfmpegMajor(avcodecMajor, 0, 0);
 			return ffmpegMajor > 0 ? $"FFmpeg {ffmpegMajor}" : $"libavcodec {avcodecMajor}";
 		}
 	}
 
 	internal static partial class NativeLibraryVersions {
+		/// <summary>The version the native binding needs, for messages: "FFmpeg 9".</summary>
+		internal static string Needed => NativeLibraryMismatch.Describe(ffmpeg.LibraryVersionMap["avcodec"]);
+
 		// Exactly the names the binding loads: avcodec-62.dll, libavcodec.so.62, libavcodec.62.dylib.
 		// Unversioned links (libavcodec.so) and full versions (libavcodec.so.62.1.100) are not loaded.
 		[GeneratedRegex(@"^(?:(?<lib>av[a-z]+|sw[a-z]+|postproc)-(?<major>\d+)\.dll|lib(?<lib>av[a-z]+|sw[a-z]+|postproc)\.so\.(?<major>\d+)|lib(?<lib>av[a-z]+|sw[a-z]+|postproc)\.(?<major>\d+)\.dylib)$",

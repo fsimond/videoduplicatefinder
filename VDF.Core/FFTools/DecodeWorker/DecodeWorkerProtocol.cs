@@ -26,7 +26,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		internal const string WorkerArgument = "--vdf-decode-worker";
 		internal const uint HelloMagic = 0x57464456; // "VDFW"
 		/// <summary>Bumped on any incompatible change; client and worker are the same build anyway.</summary>
-		internal const int ProtocolVersion = 4;
+		internal const int ProtocolVersion = 5;
 
 		internal enum RequestKind : byte {
 			ProbeAndSample = 1,
@@ -83,26 +83,31 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		}
 	}
 
-	/// <summary>The FFmpeg engine statics a request runs with, sent along with every request.</summary>
-	internal readonly record struct DecodeConfig(FFHardwareAccelerationMode HardwareAcceleration, string CustomArguments, bool FastAnalysisDecode, bool ExtendedLogging) {
-		internal static DecodeConfig Current(bool extendedLogging) =>
-			new(FfmpegEngine.HardwareAccelerationMode, FfmpegEngine.CustomFFArguments ?? string.Empty, FfmpegEngine.FastAnalysisDecode, extendedLogging);
+	/// <summary>
+	/// The FFmpeg engine statics a request runs with, sent along with every request, and
+	/// <paramref name="FilesAtOnce"/>: how many requests share the processor at the moment, this one included.
+	/// </summary>
+	internal readonly record struct DecodeConfig(FFHardwareAccelerationMode HardwareAcceleration, string CustomArguments, bool FastAnalysisDecode, bool ExtendedLogging, int FilesAtOnce) {
+		internal static DecodeConfig Current(bool extendedLogging, int filesAtOnce) =>
+			new(FfmpegEngine.HardwareAccelerationMode, FfmpegEngine.CustomFFArguments ?? string.Empty, FfmpegEngine.FastAnalysisDecode, extendedLogging, filesAtOnce);
 
 		internal void Write(BinaryWriter writer) {
 			writer.Write((int)HardwareAcceleration);
 			writer.Write(CustomArguments);
 			writer.Write(FastAnalysisDecode);
 			writer.Write(ExtendedLogging);
+			writer.Write(FilesAtOnce);
 		}
 
 		internal static DecodeConfig Read(BinaryReader reader) =>
-			new((FFHardwareAccelerationMode)reader.ReadInt32(), reader.ReadString(), reader.ReadBoolean(), reader.ReadBoolean());
+			new((FFHardwareAccelerationMode)reader.ReadInt32(), reader.ReadString(), reader.ReadBoolean(), reader.ReadBoolean(), reader.ReadInt32());
 
 		/// <summary>Applies the configuration to this (worker) process.</summary>
 		internal void Apply() {
 			FfmpegEngine.HardwareAccelerationMode = HardwareAcceleration;
 			FfmpegEngine.CustomFFArguments = CustomArguments;
 			FfmpegEngine.FastAnalysisDecode = FastAnalysisDecode;
+			FFmpegNative.VideoStreamDecoder.FilesInAllWorkers = FilesAtOnce;
 		}
 	}
 

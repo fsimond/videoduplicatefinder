@@ -5,7 +5,7 @@ Video Duplicate Finder is a cross-platform software to find duplicated video (an
 - Cross-platform
 - Fast scanning speed
 - Ultra fast rescan
-- Optional calling ffmpeg functions natively for even more speed
+- Uses FFmpeg's libraries directly, which is often several times faster than starting the ffmpeg program for every frame
 - Finds duplicate videos / images based on similarity (optional scan against pHash at zero cost)
 - Partial clip detection — finds when a shorter video is a partial clip of a longer one (audio fingerprinting)
 - Optional AI matching — neural image embeddings find cropped, mirrored, zoomed and heavily edited copies the classic methods miss, and locate trimmed clips inside longer recordings without needing audio. Runs 100% locally.
@@ -88,16 +88,21 @@ Available packages per platform:
 ### Requirements
 
 FFmpeg and FFprobe are required. On first launch VDF attempts to download them automatically (Windows and Linux, x64 and ARM64; on macOS install them with Homebrew: `brew install ffmpeg`).
-Native FFmpeg binding requires FFmpeg 9.x shared libraries (not the master branch). If it finds the FFmpeg 8 an older VDF downloaded, it says so and offers the FFmpeg 9 download.
+
+VDF reads videos with FFmpeg's libraries (**Use native Ffmpeg binding** in the settings, on by default) instead of starting the `ffmpeg` program for every frame, which often takes several times as long. This needs the shared libraries of FFmpeg 9.x (not the master branch); the automatic download includes them. If VDF finds only the program, or libraries of another version such as the FFmpeg 8 an older VDF downloaded, it offers that download. Without it scans work as well, only slower.
+
+Settings saved by a version of VDF that had the native binding off by default keep it off. Turn it on for faster scans.
 
 #### Windows
 Download the latest FFmpeg GPL shared package from https://ffmpeg.org/download.html
-Extract `ffmpeg.exe` and `ffprobe.exe` into the same folder as `VDF.GUI.exe`, a subfolder named `bin`, or ensure they are on your `PATH`.
+Extract `ffmpeg.exe`, `ffprobe.exe` and the `.dll` files next to them into the same folder as `VDF.GUI.exe`, a subfolder named `bin`, or ensure they are on your `PATH`.
 
 #### Linux
 ```bash
 sudo apt-get update && sudo apt-get install ffmpeg
 ```
+If your distribution does not have FFmpeg 9 yet, VDF offers to download its libraries when you start a scan.
+
 Then run:
 ```bash
 chmod +x VDF.GUI
@@ -141,7 +146,7 @@ The CLI is useful for scripting, scheduled tasks, and headless servers where no 
 
 ### Requirements
 
-Same as the GUI: FFmpeg and FFprobe must be on your `PATH` or in the same directory as the `vdf-cli` binary.
+Same as the GUI: FFmpeg and FFprobe must be on your `PATH` or in the same directory as the `vdf-cli` binary. With the shared libraries of FFmpeg 9.x next to them (the `gpl-shared` build from https://github.com/BtbN/FFmpeg-Builds/releases), scans are often several times faster; without the libraries `vdf-cli` starts the `ffmpeg` program for every frame.
 
 ### Installation
 
@@ -180,6 +185,7 @@ vdf-cli scan-and-compare \
 | `--include-images` | Also scan image files | off |
 | `--use-phash` | Use perceptual hashing | off |
 | `--fast-analysis-decode` | Skip deblocking and non-reference frames when sampling video for comparison | off |
+| `--native-ffmpeg false` | Always start the `ffmpeg` program instead of using FFmpeg's libraries | libraries, if found |
 | `--partial-clip-detection` | Enable partial clip detection (audio fingerprinting) | off |
 | `--partial-clip-min-ratio <n>` | Min clip/source duration ratio (0.0–1.0) | 0.10 |
 | `--partial-clip-similarity <n>` | Min audio fingerprint similarity (0.0–1.0) | 0.80 |
@@ -259,7 +265,7 @@ Enter this password in your browser to log in. A "Remember me" cookie keeps you 
 
 ### Requirements
 
-FFmpeg and FFprobe are required. When running outside Docker, VDF.Web will attempt to download them automatically on first launch. You can also install them manually via your system package manager or place them on your `PATH`.
+FFmpeg and FFprobe are required. When running outside Docker, VDF.Web will attempt to download them automatically on first launch. You can also install them manually via your system package manager or place them on your `PATH`. If that FFmpeg does not have the libraries of version 9.x, scans take longer, and the scan page offers to download them.
 
 ### Installation (self-contained archive)
 
@@ -300,7 +306,7 @@ stops with an error instead of starting a new database in the default folder.
 
 # Docker (Web UI)
 
-Docker is the easiest way to run the Web UI on a NAS, home server, or any Linux machine. FFmpeg is included in the image — no separate installation needed.
+Docker is the easiest way to run the Web UI on a NAS, home server, or any Linux machine. FFmpeg is included in the image — no separate installation needed. It is older than version 9, so scans in the container start the `ffmpeg` program for every frame.
 
 ### Requirements
 

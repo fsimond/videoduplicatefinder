@@ -42,42 +42,52 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		/// <summary>
-		/// Startup, once per session: native binding on, but the FFmpeg libraries VDF finds are
-		/// another version (typically the FFmpeg 8 an older VDF downloaded). Said right away,
-		/// so nobody wonders later why the native binding does not start.
+		/// Startup, once per session: native binding on, but the FFmpeg in VDF's own folder is another
+		/// version (typically the FFmpeg 8 an older VDF downloaded). Said right away, so nobody wonders
+		/// later why scans take longer. Any other FFmpeg is only asked about when a scan starts.
 		/// </summary>
 		public async void NotifyNativeFfmpegMismatch() {
 			if (!SettingsFile.Instance.UseNativeFfmpegBinding) return;
 			NativeLibraryMismatch? mismatch = await Task.Run(NativeLibraryVersions.FindMismatch);
-			if (mismatch == null) return;
+			if (mismatch?.Folder.StartsWith(CoreUtils.CurrentFolder, StringComparison.OrdinalIgnoreCase) != true) return;
 			Logger.Instance.Warn(FFmpegHelper.DescribeMismatch(mismatch));
 			// Startup fires before the window is shown; a dialog with a non-visible owner throws.
 			while (ApplicationHelpers.MainWindow?.IsVisible != true)
 				await Task.Delay(200);
-			await OfferNativeFfmpegUpdateAsync(mismatch);
+			await OfferNativeFfmpegAsync();
 		}
 
 		/// <summary>
-		/// Says why the native binding cannot use the FFmpeg it found and offers the matching
-		/// download (or, where none exists, how to install it). True when the binding can start now.
+		/// Native binding on, but FFmpeg's libraries are missing or another version: says so and offers
+		/// the matching download. A scan works without them as well, only slower, so "No" turns the
+		/// setting off and VDF does not ask again.
 		/// </summary>
-		async Task<bool> OfferNativeFfmpegUpdateAsync(NativeLibraryMismatch mismatch) {
-			bool canDownload = FfmpegDownloader.GetDownloadPlans().Count > 0;
-			string text = NativeMismatchText(mismatch.Folder, mismatch.Found, mismatch.Needed, canDownload);
-			if (!canDownload) {
-				await MessageBoxService.Show(text);
+		/// <returns>False when a scan should wait: the dialog was closed without an answer, or the
+		/// download did not work out.</returns>
+		async Task<bool> OfferNativeFfmpegAsync() {
+			// Nothing to offer (macOS), or nobody there to answer: the scan's log says that it takes longer.
+			if (!SettingsFile.Instance.UseNativeFfmpegBinding || ScanEngine.NativeFFmpegExists ||
+				scheduledScanInProgress || FfmpegDownloader.GetDownloadPlans().Count == 0)
+				return true;
+			switch (await MessageBoxService.Show(NativeFfmpegOffer(NativeLibraryVersions.FindMismatch()), MessageBoxButtons.Yes | MessageBoxButtons.No)) {
+			case MessageBoxButtons.Yes:
+				await DownloadSharedFfmpegAsync();
+				return ScanEngine.NativeFFmpegExists;
+			case MessageBoxButtons.No:
+				SettingsFile.Instance.UseNativeFfmpegBinding = false;
+				return true;
+			default:
 				return false;
 			}
-			if (await MessageBoxService.Show(text, MessageBoxButtons.Yes | MessageBoxButtons.No) != MessageBoxButtons.Yes)
-				return false;
-			await DownloadSharedFfmpegAsync();
-			return ScanEngine.NativeFFmpegExists;
 		}
 
-		internal static string NativeMismatchText(string folder, string found, string needed, bool canDownload) =>
-			string.Format(CultureInfo.CurrentCulture,
-				App.Lang[canDownload ? "Message.NativeFfmpegVersionMismatchDownload" : "Message.NativeFfmpegVersionMismatchManual"],
-				folder, found, needed, App.Lang["MainWindow.Settings.UseNativeFfmpegBinding"]);
+		/// <param name="mismatch">The other version that was found, null when there are no libraries at all.</param>
+		internal static string NativeFfmpegOffer(NativeLibraryMismatch? mismatch) {
+			string setting = App.Lang["MainWindow.Settings.UseNativeFfmpegBinding"];
+			return mismatch == null
+				? string.Format(CultureInfo.CurrentCulture, App.Lang["Message.NativeFfmpegLibrariesDownload"], NativeLibraryVersions.Needed, setting)
+				: string.Format(CultureInfo.CurrentCulture, App.Lang["Message.NativeFfmpegVersionMismatchDownload"], mismatch.Folder, mismatch.Found, mismatch.Needed, setting);
+		}
 
 		async Task DownloadSharedFfmpegAsync() {
 			if (IsFfmpegDownloadInProgress) return;

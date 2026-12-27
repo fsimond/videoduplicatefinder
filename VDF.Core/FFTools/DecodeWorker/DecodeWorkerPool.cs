@@ -82,6 +82,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		readonly ConcurrentBag<DecodeWorkerClient> idle = new();
 		volatile bool unavailable;
 		int started;
+		int active;
 
 		/// <summary>Worker processes started so far (diagnostics and tests).</summary>
 		internal int StartedCount => started;
@@ -128,17 +129,26 @@ namespace VDF.Core.FFTools.DecodeWorker {
 
 		T? Run<T>(string file, Action<BinaryWriter> writeRequest, Func<BinaryReader, T> readResult, TimeSpan idleTimeout,
 			Action<double>? onProgress, CancellationToken cancellationToken, out WorkerOutcome outcome) {
-			DecodeWorkerClient? client = Rent();
-			if (client == null) {
-				outcome = WorkerOutcome.Unavailable;
-				return default;
+			Interlocked.Increment(ref active);
+			try {
+				DecodeWorkerClient? client = Rent();
+				if (client == null) {
+					outcome = WorkerOutcome.Unavailable;
+					return default;
+				}
+				T? result = client.Run(writeRequest, readResult, idleTimeout, onProgress, cancellationToken, out outcome);
+				if (outcome is WorkerOutcome.Crashed or WorkerOutcome.TimedOut)
+					Logger.Instance.Warn($"Decode worker {client.ProcessId} {(outcome == WorkerOutcome.Crashed ? "crashed" : "stopped responding and was stopped")} while decoding '{file}'{client.DescribeExit()}. A new worker takes over for the next file.");
+				Return(client);
+				return result;
 			}
-			T? result = client.Run(writeRequest, readResult, idleTimeout, onProgress, cancellationToken, out outcome);
-			if (outcome is WorkerOutcome.Crashed or WorkerOutcome.TimedOut)
-				Logger.Instance.Warn($"Decode worker {client.ProcessId} {(outcome == WorkerOutcome.Crashed ? "crashed" : "stopped responding and was stopped")} while decoding '{file}'{client.DescribeExit()}. A new worker takes over for the next file.");
-			Return(client);
-			return result;
+			finally {
+				Interlocked.Decrement(ref active);
+			}
 		}
+
+		/// <summary>Called when a request is written, after the wait for a new worker: by then the others that start with it are counted.</summary>
+		internal DecodeConfig CurrentConfig(bool extendedLogging) => DecodeConfig.Current(extendedLogging, Volatile.Read(ref active));
 
 		/// <summary>
 		/// The silence to tolerate from a worker that opens a file and decodes <paramref name="positions"/>
@@ -156,10 +166,9 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		/// </summary>
 		internal WorkerSampleResult? ProbeAndSample(string path, MediaInfo? info, List<float> positions,
 			double maxSamplingDurationSeconds, IReadOnlyCollection<double> cachedKeys, bool wantRgb, bool extendedLogging, out WorkerOutcome outcome, CancellationToken cancelToken = default) {
-			var config = DecodeConfig.Current(extendedLogging);
 			return Run(path, w => {
 				w.Write((byte)RequestKind.ProbeAndSample);
-				config.Write(w);
+				CurrentConfig(extendedLogging).Write(w);
 				w.Write(path);
 				w.Write(maxSamplingDurationSeconds);
 				w.Write(info == null);
@@ -197,11 +206,10 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		/// Long files report progress, which also keeps the watchdog quiet.
 		/// </summary>
 		internal uint[][]? ExtractAudioFingerprints(string path, int[] shifts, bool extendedLogging, CancellationToken cancellationToken, Action<double>? onProgress, out WorkerOutcome outcome) {
-			var config = DecodeConfig.Current(extendedLogging);
 			// The native audio decoder already gives up on a read stalled for 120 s.
 			return Run(path, w => {
 				w.Write((byte)RequestKind.AudioFingerprint);
-				config.Write(w);
+				CurrentConfig(extendedLogging).Write(w);
 				w.Write(path);
 				w.Write(shifts.Length);
 				foreach (int shift in shifts)
@@ -222,12 +230,11 @@ namespace VDF.Core.FFTools.DecodeWorker {
 
 		/// <summary><see cref="FfmpegEngine.GetThumbnail(FfmpegSettings, bool)"/> (native, then process) in a worker.</summary>
 		internal byte[]? GetThumbnail(FfmpegSettings settings, bool extendedLogging, out bool timedOut, out WorkerOutcome outcome, CancellationToken cancelToken = default) {
-			var config = DecodeConfig.Current(extendedLogging);
 			// Room for FFmpeg's own time limits as well, should the native decoder fail.
 			TimeSpan budget = DecodeBudget(1) + 2 * TimeSpan.FromMilliseconds(FFToolsUtils.FileRunTimeoutMs + FFToolsUtils.FileRetryTimeoutMs);
 			var result = Run(settings.File, w => {
 				w.Write((byte)RequestKind.Thumbnail);
-				config.Write(w);
+				CurrentConfig(extendedLogging).Write(w);
 				w.Write(settings.File);
 				w.Write(settings.Position.Ticks);
 				w.Write(settings.GrayScale);
@@ -243,10 +250,9 @@ namespace VDF.Core.FFTools.DecodeWorker {
 
 		/// <summary><see cref="FfmpegEngine.TryGetImageInfoAndGrayBytes"/> (native only) in a worker.</summary>
 		internal bool TryGetImageInfoAndGrayBytes(string path, bool extendedLogging, out byte[]? gray, out int width, out int height, out WorkerOutcome outcome, CancellationToken cancelToken = default) {
-			var config = DecodeConfig.Current(extendedLogging);
 			var result = Run(path, w => {
 				w.Write((byte)RequestKind.ImageGray);
-				config.Write(w);
+				CurrentConfig(extendedLogging).Write(w);
 				w.Write(path);
 			}, r => (Ok: r.ReadBoolean(), Gray: ReadBytes(r), Width: r.ReadInt32(), Height: r.ReadInt32()),
 				DecodeBudget(1), null, cancelToken, out outcome);

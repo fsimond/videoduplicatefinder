@@ -28,7 +28,7 @@ namespace VDF.Core.FFTools {
 		// fast child may already have exited, which throws; ignore.
 		internal static void LowerChildPriority(Process process) => SetChildPriority(process, ProcessPriorityClass.Idle);
 
-		static void SetChildPriority(Process process, ProcessPriorityClass priority) {
+		internal static void SetChildPriority(Process process, ProcessPriorityClass priority) {
 			try { process.PriorityClass = priority; } catch { }
 		}
 

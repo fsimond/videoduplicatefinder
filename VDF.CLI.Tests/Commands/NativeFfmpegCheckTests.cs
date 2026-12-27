@@ -16,23 +16,33 @@
 
 using System.CommandLine;
 using VDF.CLI.Commands;
+using VDF.Core;
 using VDF.Core.FFTools.FFmpegNative;
 
 namespace VDF.CLI.Tests.Commands;
 
-// --native-ffmpeg next to the FFmpeg 8 an older VDF used: the scan must not start and then fail
-// with "cannot find FFmpeg libraries", it has to say which version is there, which is needed,
-// and how to get on. Swaps the static finder, so the class runs on its own.
+// Scans use FFmpeg's libraries by default, but they may be missing, or belong to the FFmpeg 8 an older
+// VDF used. The CLI then says which version is there, which is needed and how to get on. It only refuses
+// to scan when it was told to use them. Swaps the static finder, so the class runs on its own.
 [Collection(nameof(NativeFfmpegCheckTests))]
-public class NativeFfmpegCheckTests {
+public sealed class NativeFfmpegCheckTests : IDisposable {
 
 	static readonly NativeLibraryMismatch Ffmpeg8 = new(62, 63, Path.Combine(Path.GetTempPath(), "old-vdf", "bin"));
+	readonly Func<NativeLibraryMismatch?> findBefore = ScanRunner.FindNativeMismatch;
 
-	static async Task<(int Exit, string Error)> RunWithMismatch(NativeLibraryMismatch? mismatch, string commandLine) {
-		var findBefore = ScanRunner.FindNativeMismatch;
+	public NativeFfmpegCheckTests() {
+		FFmpegHelper.TestOverrideLibrariesExist = false;
+		ScanRunner.FindNativeMismatch = () => Ffmpeg8;
+	}
+
+	public void Dispose() {
+		FFmpegHelper.TestOverrideLibrariesExist = null;
+		ScanRunner.FindNativeMismatch = findBefore;
+	}
+
+	static async Task<(int Exit, string Error)> Run(string commandLine) {
 		var errorBefore = Console.Error;
 		var error = new StringWriter();
-		ScanRunner.FindNativeMismatch = () => mismatch;
 		Console.SetError(error);
 		try {
 			var root = new RootCommand("vdf-cli") { ScanCommand.Build(), ScanAndCompareCommand.Build() };
@@ -41,43 +51,53 @@ public class NativeFfmpegCheckTests {
 		}
 		finally {
 			Console.SetError(errorBefore);
-			ScanRunner.FindNativeMismatch = findBefore;
 		}
 	}
+
+	static string? Problem(bool nativeBinding, bool askedFor = false) =>
+		ScanRunner.NativeFfmpegProblem(new Settings { UseNativeFfmpegBinding = nativeBinding }, askedFor);
 
 	[Theory]
 	[InlineData("scan")]
 	[InlineData("scan-and-compare")]
-	public async Task NativeBindingWithAnotherFfmpeg_StopsBeforeTheScanAndSaysWhy(string command) {
-		string include = Path.GetTempPath();
-
-		var (exit, error) = await RunWithMismatch(Ffmpeg8, $"{command} --include \"{include}\" --native-ffmpeg");
+	public async Task NativeBindingAskedFor_WithAnotherFfmpeg_StopsBeforeTheScanAndSaysWhy(string command) {
+		var (exit, error) = await Run($"{command} --include \"{Path.GetTempPath()}\" --native-ffmpeg");
 
 		Assert.Equal(1, exit);
-		Assert.Contains(Ffmpeg8.Folder, error);
-		Assert.Contains("FFmpeg 8", error);
-		Assert.Contains("FFmpeg 9", error);
-		Assert.Contains("--native-ffmpeg", error); // the way out without downloading anything
+		// Not from its start: tests that run at the same time may print something as well.
+		Assert.Contains($"Error: The FFmpeg libraries in '{Ffmpeg8.Folder}' are FFmpeg 8, but the native binding needs FFmpeg 9.", error);
+		Assert.Contains("or run without --native-ffmpeg.", error); // the way out without downloading anything
 	}
 
 	[Fact]
-	public void WithoutTheNativeBinding_AnotherFfmpegIsNoProblem() {
-		var findBefore = ScanRunner.FindNativeMismatch;
-		ScanRunner.FindNativeMismatch = () => Ffmpeg8;
-		try {
-			Assert.Null(ScanRunner.NativeFfmpegProblem(new VDF.Core.Settings { UseNativeFfmpegBinding = false }));
-			Assert.NotNull(ScanRunner.NativeFfmpegProblem(new VDF.Core.Settings { UseNativeFfmpegBinding = true }));
-		}
-		finally { ScanRunner.FindNativeMismatch = findBefore; }
+	public void NativeBindingByDefault_WithAnotherFfmpeg_SaysThatTheScanTakesLonger() {
+		string text = Problem(nativeBinding: true)!;
+
+		Assert.All(text.Split(Environment.NewLine), line => Assert.StartsWith("[scan] ", line));
+		Assert.Contains(Ffmpeg8.Folder, text);
+		Assert.Contains("The scan starts the FFmpeg program for every frame instead", text);
+		Assert.Contains("install the FFmpeg 9 shared libraries", text);
+		Assert.Contains("--native-ffmpeg false hides this message", text);
 	}
 
-	[Fact]
-	public void NothingOfAnotherVersion_IsNoProblem() {
-		var findBefore = ScanRunner.FindNativeMismatch;
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public void WithoutAnyLibraries_TheyAreNamed(bool askedFor) {
 		ScanRunner.FindNativeMismatch = () => null;
-		try {
-			Assert.Null(ScanRunner.NativeFfmpegProblem(new VDF.Core.Settings { UseNativeFfmpegBinding = true }));
-		}
-		finally { ScanRunner.FindNativeMismatch = findBefore; }
+
+		string text = Problem(nativeBinding: true, askedFor)!;
+
+		Assert.Contains("FFmpeg's libraries were not found (", text);
+		Assert.All(FFmpegHelper.GenerateLibraryFileNames(), name => Assert.Contains(name, text));
+	}
+
+	[Fact]
+	public void WithoutTheNativeBinding_OrWithItsLibraries_AllIsWell() {
+		Assert.Null(Problem(nativeBinding: false));
+
+		(FFmpegHelper.TestOverrideLibrariesExist, ScanRunner.FindNativeMismatch) = (true, () => null);
+		Assert.Null(Problem(nativeBinding: true));
+		Assert.Null(Problem(nativeBinding: true, askedFor: true));
 	}
 }

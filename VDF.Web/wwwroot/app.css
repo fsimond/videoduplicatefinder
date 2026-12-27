@@ -351,6 +351,8 @@ input.input-invalid:focus { box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.2); }
 	font-size: 13px;
 }
 .ffmpeg-banner.checking { background: var(--bg-surface); border: 1px solid var(--border-subtle); color: var(--text-muted); }
+.ffmpeg-banner.native-hint { background: var(--bg-surface); border: 1px solid var(--border-subtle); }
+.ffmpeg-banner.native-hint button { white-space: nowrap; }
 .ffmpeg-banner.downloading { background: var(--accent-success-bg); border: 1px solid var(--accent-success-border); color: var(--accent-success-text); }
 .ffmpeg-banner.warning { background: var(--accent-error-bg); border: 1px solid var(--accent-error-border); color: var(--accent-danger-text); }
 .ffmpeg-banner.failed { background: var(--accent-error-bg); border: 1px solid var(--accent-error-border); color: var(--accent-danger-text); }

@@ -45,5 +45,6 @@ sealed class FfmpegStaticStateGuard : IDisposable {
 		FfmpegEngine.FastAnalysisDecode = _fastAnalysisDecode;
 		FfmpegEngine.DecodeWorkers = _decodeWorkers;
 		(FFToolsUtils.FileRunTimeoutMs, FFToolsUtils.FileRetryTimeoutMs) = _timeLimits;
+		VDF.Core.FFTools.FFmpegNative.FFmpegHelper.TestOverrideLibrariesExist = null;
 	}
 }
