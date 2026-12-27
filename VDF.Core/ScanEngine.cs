@@ -46,7 +46,6 @@ namespace VDF.Core {
 		public event EventHandler? ThumbnailsRetrieved;
 		public event Action<int, int>? ThumbnailProgress;
 		public event EventHandler? FilesEnumerated;
-		public event EventHandler? DatabaseCleaned;
 
 		/// <summary>Encoded placeholder image (PNG/JPEG bytes) shown when thumbnail extraction fails.</summary>
 		public byte[]? NoThumbnailImage;
@@ -496,6 +495,7 @@ namespace VDF.Core {
 				SearchTimer.Stop();
 				ElapsedTimer.Stop();
 				Logger.Instance.Info(T("Log.FinishedScanForDuplicates", SearchTimer.Elapsed));
+				await Task.Run(DropSecondPathsToOneFile);
 				LogGroupStatistics();
 				Logger.Instance.Info(T("Log.HighlightingBestResults"));
 				HighlightBestMatches();
@@ -549,8 +549,7 @@ namespace VDF.Core {
 				AI.AiComponents.EnsureReady();
 
 			ApplyDecodeSettings();
-			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
-			DatabaseUtils.InvalidateDatabaseFolder();
+			UseConfiguredDatabaseFolder();
 			ScanCrashJournal.Initialize(DatabaseUtils.GetDatabaseFolderPath());
 			Duplicates.Clear();
 			positionList.Clear();
@@ -559,6 +558,12 @@ namespace VDF.Core {
 
 			BuildPositionList();
 			NormalizeScanPaths();
+		}
+
+		void UseConfiguredDatabaseFolder() {
+			CoreUtils.ThrowIfDatabaseFolderMissing(Settings.CustomDatabaseFolder);
+			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
+			DatabaseUtils.InvalidateDatabaseFolder();
 		}
 
 		void BuildPositionList() {
@@ -640,8 +645,7 @@ namespace VDF.Core {
 			if (DatabaseUtils.Database.Count == 0) {
 				// Also a compare-only concern: the database is normally loaded by
 				// StartSearch's BuildFileList, which never ran in this process (issue #790).
-				DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
-				DatabaseUtils.InvalidateDatabaseFolder();
+				UseConfiguredDatabaseFolder();
 				DatabaseUtils.LoadDatabase();
 				// The invalid flag is not persisted and defaults to true; it is normally
 				// cleared per entry by StartSearch's hashing pass. Without this pass a
@@ -873,6 +877,9 @@ namespace VDF.Core {
 					DatabaseUtils.Database.Add(fEntry);
 				}
 			}
+			// Entries of older databases do not know whether their file is a link.
+			dbEntry.Flags.Set(EntryFlags.ReparsePoint, fEntry.Flags.Has(EntryFlags.ReparsePoint));
+			dbEntry.Flags.Set(EntryFlags.ReparsePointChecked, fEntry.Flags.Has(EntryFlags.ReparsePointChecked));
 		}
 
 		// Returns true if fEntry is a moved/renamed version of an existing analysed entry — same size
@@ -1033,22 +1040,11 @@ namespace VDF.Core {
 		public static void RemoveFromDatabase(FileEntry dbEntry) => DatabaseUtils.Database.Remove(dbEntry);
 
 		// A DB entry can outlive its file. We tell an intentional deletion from a temporarily
-		// offline drive by the file's ROOT: drive mounted but file gone = the user deleted it
+		// offline drive by the place the file was in: drive connected but file gone = the user deleted it
 		// (a "tombstone" whose fingerprint is kept when RememberDeletedContent is on, so a
-		// re-download is recognized); drive itself absent (USB unplugged, letter reassigned) =
-		// merely offline, must NOT count as deleted. UNC/unrooted paths can't be probed ->
-		// conservative: offline, never a tombstone.
-		public static bool IsDriveReady(string path) {
-			try {
-				string? root = Path.GetPathRoot(path);
-				if (string.IsNullOrEmpty(root))
-					return false;
-				return new DriveInfo(root).IsReady;
-			}
-			catch {
-				return false;
-			}
-		}
+		// re-download is recognized); drive or network share absent = merely offline, must NOT
+		// count as deleted. See DriveCheck.
+		public static bool IsDriveReady(string path) => new DriveCheck().IsConnected(path);
 		public static bool PathIsTombstone(string path) => !File.Exists(path) && IsDriveReady(path);
 		public static bool PathIsOffline(string path) => !File.Exists(path) && !IsDriveReady(path);
 
@@ -3189,12 +3185,10 @@ namespace VDF.Core {
 				$"groups with >5 items: {groupsOver5}, >10 items: {groupsOver10}");
 		}
 
-		public async void CleanupDatabase() {
-			await Task.Run(() => {
-				DatabaseUtils.CleanupDatabase(preserveDeletedContentMemory: Settings.RememberDeletedContent);
-			});
-			DatabaseCleaned?.Invoke(this, new EventArgs());
-		}
+		/// <summary>Removes the entries of deleted and unreadable files. Do not call during a scan.</summary>
+		/// <returns>How many entries were removed and how many stayed because their drive is not connected.</returns>
+		public Task<(int Removed, int Offline)> CleanupDatabase() =>
+			Task.Run(() => DatabaseUtils.CleanupDatabase(preserveDeletedContentMemory: Settings.RememberDeletedContent));
 		public static void ClearDatabase() => DatabaseUtils.ClearDatabase();
 
 		// A "ghost" is an entry whose file is gone from a currently-MOUNTED drive and that carries
@@ -3203,31 +3197,22 @@ namespace VDF.Core {
 		// re-download is recognized), a ghost can never match anything and can never heal (the
 		// file is gone), so it is pure dead weight iterated by every scan. Offline drives are
 		// excluded, same discipline as PathIsTombstone: their files may still exist.
-		static bool IsGhostEntry(FileEntry e, Dictionary<string, bool> driveReadyCache) {
-			if (e.AudioFingerprint != null) return false;
-			if (e.grayBytes != null)
-				foreach (var v in e.grayBytes.Values)
-					if (v != null) return false;   // at least one usable frame hash -> keep as tombstone
-			if (File.Exists(e.Path)) return false;
-			string root = Path.GetPathRoot(e.Path) ?? string.Empty;
-			if (!driveReadyCache.TryGetValue(root, out bool ready))
-				driveReadyCache[root] = ready = IsDriveReady(e.Path);
-			return ready;
-		}
+		static bool IsGhostEntry(FileEntry e, DriveCheck drives) =>
+			!e.HasComparableData() && drives.Look(e.Path) == DriveCheck.State.Deleted;
 		/// <summary>Counts what <see cref="PruneGhostEntries"/> would remove (read-only preview).</summary>
 		public static int CountGhostEntries() {
-			var readyCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+			var drives = new DriveCheck();
 			int n = 0;
 			foreach (var e in DatabaseUtils.Database)
-				if (IsGhostEntry(e, readyCache)) n++;
+				if (IsGhostEntry(e, drives)) n++;
 			return n;
 		}
 		/// <summary>Removes ghost entries and saves the database. Do not call during a scan.</summary>
 		public static int PruneGhostEntries() {
-			var readyCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+			var drives = new DriveCheck();
 			var ghosts = new List<FileEntry>();
 			foreach (var e in DatabaseUtils.Database)
-				if (IsGhostEntry(e, readyCache)) ghosts.Add(e);
+				if (IsGhostEntry(e, drives)) ghosts.Add(e);
 			foreach (var g in ghosts)
 				DatabaseUtils.Database.Remove(g);
 			if (ghosts.Count > 0)

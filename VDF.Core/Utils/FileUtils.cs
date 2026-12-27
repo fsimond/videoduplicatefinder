@@ -15,9 +15,11 @@
 //
 
 using System.Collections.Frozen;
+using System.Globalization;
 using System.IO.Enumeration;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace VDF.Core.Utils {
 	internal static class FileUtils {
@@ -150,7 +152,9 @@ namespace VDF.Core.Utils {
 						// Attributes come prepopulated from the enumeration — no extra syscall.
 						FileAttributes attributes = subFolder.Attributes;
 						// Hidden AND System only (see HiddenSystemFolder); System alone is scanned.
-						if ((attributes & HiddenSystemFolder) == HiddenSystemFolder) {
+						// Linux has no such attributes; a drive's trash is known by its name there.
+						if ((attributes & HiddenSystemFolder) == HiddenSystemFolder ||
+							(OperatingSystem.IsLinux() && IsTopDirTrashName(subFolder.Name))) {
 							skippedHiddenSystem++;
 							continue;
 						}
@@ -220,83 +224,15 @@ namespace VDF.Core.Utils {
 
 		static readonly System.Text.UTF8Encoding strictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-		/// <summary>
-		/// Possible flags for the SHFileOperation method.
-		/// </summary>
-		[Flags]
-		internal enum FileOperationFlags : ushort {
-			/// <summary>
-			/// Do not show a dialog during the process
-			/// </summary>
-			FOF_SILENT = 0x0004,
-			/// <summary>
-			/// Do not ask the user to confirm selection
-			/// </summary>
-			FOF_NOCONFIRMATION = 0x0010,
-			/// <summary>
-			/// Delete the file to the recycle bin.  (Required flag to send a file to the bin
-			/// </summary>
-			FOF_ALLOWUNDO = 0x0040,
-			/// <summary>
-			/// Do not show the names of the files or folders that are being recycled.
-			/// </summary>
-			FOF_SIMPLEPROGRESS = 0x0100,
-			/// <summary>
-			/// Surpress errors, if any occur during the process.
-			/// </summary>
-			FOF_NOERRORUI = 0x0400,
-			/// <summary>
-			/// Warn if files are too big to fit in the recycle bin and will need
-			/// to be deleted completely.
-			/// </summary>
-			FOF_WANTNUKEWARNING = 0x4000,
-		}
+		[DllImport("libc", EntryPoint = "realpath")]
+		static extern IntPtr RealPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolvedPath);
+
+		[DllImport("libc", EntryPoint = "geteuid")]
+		static extern uint GetEffectiveUserId();
 
 		/// <summary>
-		/// File Operation Function Type for SHFileOperation
-		/// </summary>
-		internal enum FileOperationType : uint {
-			/// <summary>
-			/// Move the objects
-			/// </summary>
-			FO_MOVE = 0x0001,
-			/// <summary>
-			/// Copy the objects
-			/// </summary>
-			FO_COPY = 0x0002,
-			/// <summary>
-			/// Delete (or recycle) the objects
-			/// </summary>
-			FO_DELETE = 0x0003,
-			/// <summary>
-			/// Rename the object(s)
-			/// </summary>
-			FO_RENAME = 0x0004,
-		}
-
-		[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-		internal struct SHFILEOPSTRUCT {
-
-			public IntPtr hwnd;
-			[MarshalAs(UnmanagedType.U4)]
-			public FileOperationType wFunc;
-			public string pFrom;
-			public string pTo;
-			public FileOperationFlags fFlags;
-			[MarshalAs(UnmanagedType.Bool)]
-			public bool fAnyOperationsAborted;
-			public IntPtr hNameMappings;
-			public string lpszProgressTitle;
-		}
-
-		[DllImport("shell32.dll", CharSet = CharSet.Auto)]
-		internal static extern int SHFileOperation(ref SHFILEOPSTRUCT FileOp);
-
-		/// <summary>
-		/// Moves a file to the system trash/recycle bin on Linux and macOS.
-		/// Returns true if the file was successfully moved to trash, false if trash is unavailable
-		/// (caller should fall back to permanent deletion).
-		/// Not intended for Windows — use SHFileOperation there.
+		/// Moves a file to the system trash on Linux and macOS. Returns false when there is no trash for it;
+		/// the file is still there then. <see cref="Trash.Move"/> is the one for every system.
 		/// </summary>
 		internal static bool MoveToTrash(string filePath) {
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
@@ -306,41 +242,112 @@ namespace VDF.Core.Utils {
 			return false;
 		}
 
+		static bool IsTopDirTrashName(string name) =>
+			name == ".Trash" || (name.StartsWith(".Trash-", StringComparison.Ordinal) && uint.TryParse(name.AsSpan(7), NumberStyles.None, null, out _));
+
+		// Freedesktop.org Trash specification: https://specifications.freedesktop.org/trash/latest/
+		[SupportedOSPlatform("linux")]
 		static bool MoveToTrashLinux(string filePath) {
-			// Freedesktop.org Trash specification: https://specifications.freedesktop.org/trash-spec/
 			string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME")
 				?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
-			string filesDir = Path.Combine(dataHome, "Trash", "files");
-			string infoDir = Path.Combine(dataHome, "Trash", "info");
+			return MoveToTrashLinux(filePath, Path.Combine(dataHome, "Trash"));
+		}
 
+		[SupportedOSPlatform("linux")]
+		internal static bool MoveToTrashLinux(string filePath, string homeTrash) {
 			try {
-				Directory.CreateDirectory(filesDir);
-				Directory.CreateDirectory(infoDir);
+				filePath = Path.GetFullPath(filePath);
+				// Only the folder is resolved: a file that is itself a symlink is trashed as the link.
+				string realDir = ResolveSymlinks(Path.GetDirectoryName(filePath)!);
+				string realPath = Path.Combine(realDir, Path.GetFileName(filePath));
+				var drives = DriveInfo.GetDrives();
+				string topDir = GetTopDir(realDir, drives);
+
+				bool homeUsable = TryCreateTrash(homeTrash);
+				if (homeUsable && GetTopDir(ResolveSymlinks(homeTrash), drives) == topDir)
+					return TryMoveIntoTrash(realPath, homeTrash, filePath);
+
+				// Network files are not trashed; the user is asked instead.
+				// .NET counts fuseblk as network too, but those are local disks (NTFS through ntfs-3g).
+				var drive = new DriveInfo(topDir);
+				if ((drive.DriveType != DriveType.Network || drive.DriveFormat == "fuseblk") && MoveToTopDirTrash(realPath, topDir))
+					return true;
+				// A path that only looks like it is on the home partition is copied.
+				return homeUsable && IsOnSameFileSystem(filePath, homeTrash) && TryMoveIntoTrash(realPath, homeTrash, filePath);
+			}
+			catch {
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// Moves a file to the trash of the partition mounted at <paramref name="topDir"/>:
+		/// the administrator's .Trash/$uid if .Trash passes the checks the specification
+		/// demands (sticky bit set, not a symlink), otherwise .Trash-$uid.
+		/// </summary>
+		[SupportedOSPlatform("linux")]
+		internal static bool MoveToTopDirTrash(string realPath, string topDir) {
+			uint uid = GetEffectiveUserId();
+			string originalPath = Path.GetRelativePath(topDir, realPath);
+			var shared = new DirectoryInfo(Path.Combine(topDir, ".Trash"));
+			if (shared.Exists && shared.LinkTarget == null && (shared.UnixFileMode & UnixFileMode.StickyBit) != 0 &&
+				TryMoveIntoTopDir(Path.Combine(shared.FullName, $"{uid}")))
+				return true;
+			return TryMoveIntoTopDir(Path.Combine(topDir, $".Trash-{uid}"));
+
+			// Others may be able to write to topDir, so folders they planted there must not receive the file.
+			bool TryMoveIntoTopDir(string trashDir) =>
+				TryCreateTrash(trashDir) &&
+				HardLinkUtils.IsDirectoryOwnedBy(trashDir, uid) &&
+				HardLinkUtils.IsDirectoryOwnedBy(Path.Combine(trashDir, "files"), uid) &&
+				HardLinkUtils.IsDirectoryOwnedBy(Path.Combine(trashDir, "info"), uid) &&
+				TryMoveIntoTrash(realPath, trashDir, originalPath);
+		}
+
+		[SupportedOSPlatform("linux")]
+		static bool TryCreateTrash(string trashDir) {
+			try {
+				// The mode only applies to the last folder of a path, so each one is created on its own.
+				foreach (string dir in new[] { trashDir, Path.Combine(trashDir, "files"), Path.Combine(trashDir, "info") })
+					Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+				return true;
+			}
+			catch {
+				return false;
+			}
+		}
+
+		[SupportedOSPlatform("linux")]
+		static bool TryMoveIntoTrash(string filePath, string trashDir, string originalPath) {
+			string fileName = Path.GetFileName(filePath);
+			string newName = fileName;
+			string destPath, infoPath;
+			FileStream info;
+			try {
+				for (int counter = 1; ; counter++) {
+					destPath = Path.Combine(trashDir, "files", newName);
+					infoPath = Path.Combine(trashDir, "info", newName + ".trashinfo");
+					try {
+						if (!File.Exists(destPath)) {
+							// Creating the info file reserves the name, also against other programs.
+							info = new FileStream(infoPath, FileMode.CreateNew);
+							break;
+						}
+					}
+					catch (IOException) when (File.Exists(infoPath)) { }
+					newName = $"{Path.GetFileNameWithoutExtension(fileName)}_{counter}{Path.GetExtension(fileName)}";
+				}
 			}
 			catch {
 				return false;
 			}
 
-			// If the file is on a different filesystem (e.g. network share), skip trash
-			// to avoid downloading the entire file to the local trash directory.
-			if (!IsOnSameFileSystem(filePath, filesDir))
-				return false;
-
-			string fileName = Path.GetFileName(filePath);
-			string destPath = Path.Combine(filesDir, fileName);
-			string infoPath = Path.Combine(infoDir, fileName + ".trashinfo");
-
-			// Resolve name conflicts
-			int counter = 1;
-			while (File.Exists(destPath) || File.Exists(infoPath)) {
-				string newName = $"{Path.GetFileNameWithoutExtension(fileName)}_{counter++}{Path.GetExtension(fileName)}";
-				destPath = Path.Combine(filesDir, newName);
-				infoPath = Path.Combine(infoDir, newName + ".trashinfo");
-			}
-
-			string trashInfo = $"[Trash Info]\nPath={filePath}\nDeletionDate={DateTime.Now:yyyy-MM-ddTHH:mm:ss}\n";
+			// The specification wants the path escaped as in URLs.
+			string escapedPath = Uri.EscapeDataString(originalPath).Replace("%2F", "/");
+			string trashInfo = $"[Trash Info]\nPath={escapedPath}\nDeletionDate={DateTime.Now:yyyy-MM-ddTHH:mm:ss}\n";
 			try {
-				File.WriteAllText(infoPath, trashInfo);
+				using (var writer = new StreamWriter(info))
+					writer.Write(trashInfo);
 				File.Move(filePath, destPath);
 				return true;
 			}
@@ -366,6 +373,28 @@ namespace VDF.Core.Utils {
 			}
 		}
 
+		internal static string ResolveSymlinks(string path) {
+			IntPtr resolved = RealPath(path, IntPtr.Zero);
+			if (resolved == IntPtr.Zero)
+				throw new IOException($"Failed to resolve '{path}'");
+			string result = Marshal.PtrToStringUTF8(resolved)!;
+			Marshal.FreeHGlobal(resolved); // free(3) on Unix
+			return result;
+		}
+
+		/// <summary>The highest folder a file in <paramref name="realDir"/> can be renamed to without copying it.</summary>
+		internal static string GetTopDir(string realDir, DriveInfo[] drives) {
+			// Whole folder names only: /home2 is not on the partition mounted at /home.
+			string mountPoint = drives.Select(d => d.Name)
+				.Where(name => (realDir + "/").StartsWith(name + "/", StringComparison.Ordinal))
+				.MaxBy(name => name.Length) ?? "/";
+			// A nested btrfs subvolume is not a mount, but has its own device number and needs a copy to leave.
+			string topDir = realDir;
+			while (topDir != mountPoint && Path.GetDirectoryName(topDir) is string parent && HardLinkUtils.AreOnSameDevice(topDir, parent))
+				topDir = parent;
+			return topDir;
+		}
+
 		static string GetMountPoint(string fullPath, DriveInfo[] drives) {
 			string bestMatch = "/";
 			foreach (var drive in drives) {
@@ -377,8 +406,8 @@ namespace VDF.Core.Utils {
 
 		static bool MoveToTrashMacOS(string filePath) {
 			// ~/.Trash is the standard macOS trash for the home volume.
-			// For files on other volumes, macOS uses <volume>/.Trashes/<uid>/ — but that
-			// requires cross-volume copy+delete. Fall back to permanent deletion in that case.
+			// For files on other volumes, macOS uses <volume>/.Trashes/<uid>/, which is not
+			// supported here: the file stays and the user is asked.
 			string trashDir = Path.Combine(
 				Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
 

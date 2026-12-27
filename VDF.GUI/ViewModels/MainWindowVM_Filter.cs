@@ -69,7 +69,7 @@ namespace VDF.GUI.ViewModels {
 		HashSet<Guid> _groupsWithOneFileLeft = new();
 		void RebuildGroupsWithOneFileLeft() {
 			if (!FilterHideGroupsWithOneFileLeft) { _groupsWithOneFileLeft.Clear(); return; }
-			var (isTombstone, _) = ResultsListBuilder.CreateCachedPathStatus(File.Exists, VDF.Core.ScanEngine.IsDriveReady);
+			var (isTombstone, _) = ResultsListBuilder.CreateCachedPathStatus(File.Exists, new VDF.Core.Utils.DriveCheck().IsConnected);
 			_groupsWithOneFileLeft = GroupsWithAtMostOneFileLeft(Duplicates, isTombstone);
 		}
 

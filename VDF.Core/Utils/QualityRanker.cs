@@ -19,15 +19,29 @@ using VDF.Core.ViewModels;
 
 namespace VDF.Core.Utils {
 	public static class QualityRanker {
-		/// <summary>Keep an available full-length member when a group also contains partial clips.</summary>
-		public static IList<T> KeeperCandidates<T>(IList<T> items, Func<T, DuplicateItem> itemInfo) {
-			if (!items.Any(item => itemInfo(item).Flags.HasFlag(DuplicateFlags.PartialClip)))
-				return items;
-			var fullLength = items.Where(item => !itemInfo(item).Flags.HasFlag(DuplicateFlags.PartialClip)).ToList();
-			if (fullLength.Count == 0)
-				return items;
-			var available = fullLength.Where(item => File.Exists(itemInfo(item).Path)).ToList();
-			return available.Count > 0 ? available : fullLength;
+		/// <summary>
+		/// The member of a group to keep when the others are to be deleted: the one <paramref name="pick"/> prefers
+		/// among those that are on disk. A better copy that is gone, or whose drive is not connected, is no reason to
+		/// delete the last one there is. When the group also contains partial clips, only a full-length member is kept.
+		/// </summary>
+		/// <returns>
+		/// Null when files are left but none of them can take the place of the others, which are partial clips then: leave
+		/// the group alone. When no file is left there is nothing to lose, and the result is the preferred entry.
+		/// </returns>
+		public static T? PickAvailable<T>(IList<T> items, Func<T, DuplicateItem> itemInfo, Func<IList<T>, T> pick,
+			Func<string, bool>? exists = null) where T : class {
+			exists ??= File.Exists;
+			bool IsClip(T item) => itemInfo(item).Flags.HasFlag(DuplicateFlags.PartialClip);
+			bool IsOnDisk(T item) => exists(itemInfo(item).Path);
+
+			IList<T> candidates = items.Any(IsClip) && !items.All(IsClip) ? items.Where(item => !IsClip(item)).ToList() : items;
+			T best = pick(candidates);
+			if (IsOnDisk(best))
+				return best;
+			var available = candidates.Where(IsOnDisk).ToList();
+			if (available.Count > 0)
+				return pick(available);
+			return items.Any(IsOnDisk) ? null : best;
 		}
 
 		public sealed class Criterion<T> {

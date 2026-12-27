@@ -141,9 +141,7 @@ namespace VDF.GUI.ViewModels {
 			using var undoBatch = BeginSelectionUndoBatch();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsFull(first), (first, cluster) => {
 				cluster.Insert(0, first);
-				var keep = VDF.Core.Utils.QualityRanker.KeeperCandidates(cluster, d => d.ItemInfo)[0];
-				foreach (var dup in cluster)
-					dup.Checked = dup.ItemInfo.Path != keep.ItemInfo.Path;
+				CheckAllButKeeper(cluster, c => c[0]);
 			});
 		});
 
@@ -151,9 +149,7 @@ namespace VDF.GUI.ViewModels {
 			using var undoBatch = BeginSelectionUndoBatch();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Add(first);
-				var keep = VDF.Core.Utils.QualityRanker.KeeperCandidates(cluster, d => d.ItemInfo).MinBy(s => s.ItemInfo.SizeLong)!;
-				foreach (var dup in cluster)
-					dup.Checked = dup.ItemInfo.Path != keep.ItemInfo.Path;
+				CheckAllButKeeper(cluster, c => c.MinBy(s => s.ItemInfo.SizeLong)!);
 			});
 		});
 
@@ -161,9 +157,7 @@ namespace VDF.GUI.ViewModels {
 			using var undoBatch = BeginSelectionUndoBatch();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Add(first);
-				var keep = VDF.Core.Utils.QualityRanker.KeeperCandidates(cluster, d => d.ItemInfo).MaxBy(s => s.ShownDate)!;
-				foreach (var dup in cluster)
-					dup.Checked = dup.ItemInfo.Path != keep.ItemInfo.Path;
+				CheckAllButKeeper(cluster, c => c.MaxBy(s => s.ShownDate)!);
 			});
 		});
 
@@ -171,9 +165,7 @@ namespace VDF.GUI.ViewModels {
 			using var undoBatch = BeginSelectionUndoBatch();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Add(first);
-				var keep = VDF.Core.Utils.QualityRanker.KeeperCandidates(cluster, d => d.ItemInfo).MinBy(s => s.ShownDate)!;
-				foreach (var dup in cluster)
-					dup.Checked = dup.ItemInfo.Path != keep.ItemInfo.Path;
+				CheckAllButKeeper(cluster, c => c.MinBy(s => s.ShownDate)!);
 			});
 		});
 
@@ -190,18 +182,20 @@ namespace VDF.GUI.ViewModels {
 			var criteria = ActiveQualityCriteria.ToList();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Insert(0, first);
-
-				var keep = VDF.Core.Utils.QualityRanker.PickKeeper(
-					VDF.Core.Utils.QualityRanker.KeeperCandidates(cluster, d => d.ItemInfo),
-					criteria,
-					d => d.ItemInfo.IsImage);
-
-				keep.Checked = false;
-				for (int i = 0; i < cluster.Count; i++)
-					if (cluster[i].ItemInfo.Path != keep.ItemInfo.Path)
-						cluster[i].Checked = true;
+				CheckAllButKeeper(cluster, c => VDF.Core.Utils.QualityRanker.PickKeeper(c, criteria, d => d.ItemInfo.IsImage));
 			});
 		});
+
+		/// <summary>
+		/// Checks every file except the one to keep, which is a file that is on disk. Leaves the files alone when
+		/// none of those on disk can take the place of the others.
+		/// </summary>
+		internal static void CheckAllButKeeper(IList<DuplicateItemVM> items, Func<IList<DuplicateItemVM>, DuplicateItemVM> pick) {
+			var keep = VDF.Core.Utils.QualityRanker.PickAvailable(items, d => d.ItemInfo, pick);
+			if (keep == null) return;
+			foreach (var item in items)
+				item.Checked = item.ItemInfo.Path != keep.ItemInfo.Path;
+		}
 
 		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();

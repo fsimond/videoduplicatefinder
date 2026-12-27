@@ -17,6 +17,7 @@
 using System.CommandLine;
 using System.Text.Json;
 using VDF.CLI.Actions;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 
 namespace VDF.CLI.Commands {
@@ -84,15 +85,17 @@ namespace VDF.CLI.Commands {
 				bool doDelete = parseResult.GetValue(deleteOpt) || doPermanent;
 				bool dryRun = !doDelete || parseResult.GetValue(dryRunOpt);
 
-				int failed = await ExecuteDeletion(marked, dryRun, doPermanent);
+				int failed = await ExecuteDeletion(duplicates, marked, dryRun, doPermanent);
 				return failed > 0 ? 1 : 0;
 			});
 
 			return cmd;
 		}
 
-		/// <summary>Returns the number of files that failed to delete (0 in dry-run).</summary>
-		internal static async Task<int> ExecuteDeletion(IReadOnlyList<DuplicateItem> marked, bool dryRun, bool permanent) {
+		/// <summary>Returns the number of files that were to be deleted but are still there (0 in dry-run).</summary>
+		/// <param name="duplicates">The complete groups, to check that one of the other files is still there.</param>
+		internal static async Task<int> ExecuteDeletion(IEnumerable<DuplicateItem> duplicates, IReadOnlyList<DuplicateItem> marked,
+			bool dryRun, bool permanent, DiskDeletion.FileOperations? files = null, int countdown = 3) {
 			if (marked.Count == 0) {
 				Console.Error.WriteLine("No files selected for deletion by the chosen strategy.");
 				return 0;
@@ -102,92 +105,52 @@ namespace VDF.CLI.Commands {
 				Console.Error.WriteLine();
 				Console.Error.WriteLine("WARNING: Automatic deletion is not recommended.");
 				Console.Error.WriteLine($"         {marked.Count} file(s) will be {(permanent ? "permanently deleted" : "moved to trash")}.");
-				Console.Error.WriteLine("         This action cannot be undone. Proceeding in 3 seconds... (Ctrl+C to abort)");
-				await Task.Delay(3000);
+				Console.Error.WriteLine($"         This action cannot be undone. Proceeding in {countdown} seconds... (Ctrl+C to abort)");
+				await Task.Delay(TimeSpan.FromSeconds(countdown));
 			}
 
-			int deleted = 0, failed = 0;
-			foreach (var item in marked) {
-				if (dryRun) {
-					Console.WriteLine($"[dry-run] would delete: {item.Path}");
-					continue;
-				}
+			var isMarked = new HashSet<DuplicateItem>(marked);
+			var keptPaths = duplicates.Where(item => !isMarked.Contains(item)).ToLookup(item => item.GroupId, item => item.Path);
 
-				try {
-					if (permanent) {
-						File.Delete(item.Path);
+			int deleted = 0, missing = 0, withoutTrash = 0, notDeleted = 0;
+			DiskDeletion.Run(marked, permanent ? DiskDeletion.Mode.Permanently : DiskDeletion.Mode.Trash,
+				item => item.Path, item => keptPaths[item.GroupId].ToList(), (item, result) => {
+					switch (result.Outcome) {
+					case DiskDeletion.Outcome.Deleted:
+						deleted++;
+						if (dryRun)
+							Console.WriteLine($"[dry-run] would delete: {item.Path}");
+						else
+							Console.Error.WriteLine($"{(permanent || result.Message != null ? "Deleted" : "Moved to trash")}: {item.Path}{(result.Message is { } note ? $" ({note})" : string.Empty)}");
+						break;
+					case DiskDeletion.Outcome.Missing:
+						missing++;
+						Console.Error.WriteLine($"Not found: {item.Path}");
+						break;
+					case DiskDeletion.Outcome.NoTrash:
+						withoutTrash++;
+						notDeleted++;
+						Console.Error.WriteLine($"Not deleted, there is no trash for it: {item.Path}");
+						break;
+					case DiskDeletion.Outcome.LastCopy:
+						notDeleted++;
+						Console.Error.WriteLine($"Not deleted, no other copy of it was found: {item.Path}");
+						break;
+					default:
+						notDeleted++;
+						Console.Error.WriteLine($"Failed to delete '{item.Path}': {result.Message}");
+						break;
 					}
-					else {
-						MoveToTrash(item.Path);
-					}
-					Console.Error.WriteLine($"Deleted: {item.Path}");
-					deleted++;
-				}
-				catch (Exception ex) {
-					Console.Error.WriteLine($"Failed to delete '{item.Path}': {ex.Message}");
-					failed++;
-				}
-			}
+				}, dryRun: dryRun, files: files);
 
-			if (!dryRun) {
-				Console.Error.WriteLine($"Done. {deleted} deleted, {failed} failed.");
+			if (dryRun) {
+				Console.Error.WriteLine($"[dry-run] {deleted} file(s) would be deleted. Use --delete or --delete-permanent to proceed.");
+				return 0;
 			}
-			else {
-				Console.Error.WriteLine($"[dry-run] {marked.Count} file(s) would be deleted. Use --delete or --delete-permanent to proceed.");
-			}
-			return failed;
+			Console.Error.WriteLine($"Done. {deleted} {(permanent ? "deleted" : "moved to trash")}, {notDeleted} not deleted, {missing} not found.");
+			if (withoutTrash > 0)
+				Console.Error.WriteLine("Network drives and some other drives have no trash. Use --delete-permanent to delete their files for good.");
+			return notDeleted;
 		}
-
-		static void MoveToTrash(string path) {
-			// Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile with recycle option is Windows-only.
-			// For cross-platform trash support we use a best-effort approach.
-			if (OperatingSystem.IsWindows()) {
-				Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
-					path,
-					Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
-					Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
-			}
-			else if (OperatingSystem.IsLinux()) {
-				// XDG trash specification: move to ~/.local/share/Trash/files/
-				string trashDir = Path.Combine(
-					Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-					".local", "share", "Trash", "files");
-				Directory.CreateDirectory(trashDir);
-				// Skip trash for cross-filesystem files (e.g. network shares) to avoid downloading
-				if (!VDF.Core.Utils.FileUtils.IsOnSameFileSystem(path, trashDir)) {
-					File.Delete(path);
-					return;
-				}
-				string dest = Path.Combine(trashDir, Path.GetFileName(path));
-				// Avoid overwriting existing trash entries
-				int n = 1;
-				while (File.Exists(dest))
-					dest = Path.Combine(trashDir, $"{Path.GetFileNameWithoutExtension(path)}_{n++}{Path.GetExtension(path)}");
-				File.Move(path, dest);
-			}
-			else if (OperatingSystem.IsMacOS()) {
-				// macOS: move to ~/.Trash/
-				string trashDir = Path.Combine(
-					Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-					".Trash");
-				Directory.CreateDirectory(trashDir);
-				// Skip trash for cross-volume files to avoid cross-volume copy
-				if (!VDF.Core.Utils.FileUtils.IsOnSameFileSystem(path, trashDir)) {
-					File.Delete(path);
-					return;
-				}
-				string dest = Path.Combine(trashDir, Path.GetFileName(path));
-				int n = 1;
-				while (File.Exists(dest))
-					dest = Path.Combine(trashDir, $"{Path.GetFileNameWithoutExtension(path)}_{n++}{Path.GetExtension(path)}");
-				File.Move(path, dest);
-			}
-			else {
-				// Fallback: permanent delete with a warning
-				Console.Error.WriteLine($"Warning: trash not supported on this OS. Permanently deleting: {path}");
-				File.Delete(path);
-			}
-		}
-
 	}
 }

@@ -19,11 +19,11 @@ using VDF.Core.Utils;
 namespace VDF.Core.Tests;
 
 /// <summary>
-/// Cleanup semantics around RememberDeletedContent: with the feature OFF, cleanup behaves
-/// exactly as before (every missing/error entry removed); with it ON, tombstones (missing
-/// file + comparable data on a mounted drive) and offline-drive entries survive while
-/// error-flagged entries and data-less ghosts still go. PruneGhostEntries removes only
-/// ghosts regardless of the setting.
+/// Cleanup semantics around RememberDeletedContent: with the feature OFF, cleanup removes
+/// every deleted file and every error entry; with it ON, tombstones (missing file +
+/// comparable data on a mounted drive) survive while data-less ghosts still go. Entries on a
+/// drive that is not connected survive either way: their files are most likely still there.
+/// PruneGhostEntries removes only ghosts regardless of the setting.
 /// </summary>
 [Collection("DatabaseUtils")] // DatabaseUtils is static — serialize with other classes touching it
 public class TombstoneCleanupTests : IDisposable {
@@ -75,16 +75,16 @@ public class TombstoneCleanupTests : IDisposable {
 	}
 
 	[Fact]
-	public void Cleanup_FeatureOff_RemovesEveryMissingOrErrorEntry() {
+	public void Cleanup_FeatureOff_RemovesDeletedAndErrorEntries_KeepsOffline() {
 		if (!OperatingSystem.IsWindows()) return; // drive-letter semantics
 		SeedDatabase();
 
-		DatabaseUtils.CleanupDatabase(preserveDeletedContentMemory: false);
+		Assert.Equal((3, 1), DatabaseUtils.CleanupDatabase(preserveDeletedContentMemory: false));
 
 		Assert.True(InDb(_existingFile));
-		Assert.False(InDb(MissingTombstone)); // pre-feature behavior: missing = gone
+		Assert.False(InDb(MissingTombstone)); // without the feature: missing = gone
 		Assert.False(InDb(MissingGhost));
-		Assert.False(InDb(OfflineNoData));
+		Assert.True(InDb(OfflineNoData)); // it used to go as well: a cleanup without the USB drive emptied the library
 		Assert.False(InDb(_existingFile + ".err"));
 	}
 
@@ -93,7 +93,7 @@ public class TombstoneCleanupTests : IDisposable {
 		if (!OperatingSystem.IsWindows()) return;
 		SeedDatabase();
 
-		DatabaseUtils.CleanupDatabase(preserveDeletedContentMemory: true);
+		Assert.Equal((2, 1), DatabaseUtils.CleanupDatabase(preserveDeletedContentMemory: true));
 
 		Assert.True(InDb(_existingFile));
 		Assert.True(InDb(MissingTombstone));  // re-download memory survives cleanup

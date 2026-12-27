@@ -150,6 +150,12 @@ namespace VDF.GUI.ViewModels {
 		public bool IsTombstone => ItemInfo != null && VDF.Core.ScanEngine.PathIsTombstone(ItemInfo.Path);
 		[JsonIgnore]
 		public bool IsOffline => ItemInfo != null && VDF.Core.ScanEngine.PathIsOffline(ItemInfo.Path);
+		/// <summary>
+		/// The file was deleted before the results were listed: a remembered deletion, not a copy that got lost
+		/// since. The other files of its group can be deleted without asking whether a copy is left.
+		/// </summary>
+		[JsonIgnore]
+		public bool WasDeletedBefore { get; set; }
 
 		[JsonInclude]
 		public string ThumbnailKey { get; set; }

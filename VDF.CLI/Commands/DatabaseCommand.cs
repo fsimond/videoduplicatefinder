@@ -29,22 +29,37 @@ namespace VDF.CLI.Commands {
 			return cmd;
 		}
 
+		/// <summary>Loads the database that --database names. False, with the reason printed, when that is not possible.</summary>
+		static async Task<bool> LoadDatabase(ParseResult parseResult) {
+			var folder = parseResult.GetValue(SharedOptions.Database);
+			if (ScanRunner.DatabaseFolderProblem(folder) is { } problem) {
+				Console.Error.WriteLine(problem);
+				return false;
+			}
+			if (folder != null) {
+				DatabaseUtils.CustomDatabaseFolder = folder;
+				DatabaseUtils.InvalidateDatabaseFolder();
+			}
+			if (await ScanEngine.LoadDatabase())
+				return true;
+			Console.Error.WriteLine("Error: the database could not be read. If it is damaged, it is now called ScannedFiles._DAMAGED.db, and the next scan starts a new one.");
+			return false;
+		}
+
 		static Command BuildClean() {
 			var cmd = new Command("clean",
 				"Remove database entries for files that no longer exist on disk or have errors.");
 			cmd.Options.Add(SharedOptions.Database);
 
 			cmd.SetAction(async (parseResult, ct) => {
-				var db = parseResult.GetValue(SharedOptions.Database);
-				if (db != null) DatabaseUtils.CustomDatabaseFolder = db;
+				if (!await LoadDatabase(parseResult))
+					return 1;
+				Console.Error.WriteLine($"Database loaded: {DatabaseUtils.Database.Count:N0} entries.");
 
-				await ScanEngine.LoadDatabase();
-				int before = DatabaseUtils.Database.Count;
-				Console.Error.WriteLine($"Database loaded: {before:N0} entries.");
-
-				DatabaseUtils.CleanupDatabase();
-				int removed = before - DatabaseUtils.Database.Count;
+				var (removed, offline) = DatabaseUtils.CleanupDatabase();
 				Console.Error.WriteLine($"Cleanup complete: {removed:N0} entries removed, {DatabaseUtils.Database.Count:N0} remaining.");
+				if (offline > 0)
+					Console.Error.WriteLine($"{offline:N0} entries were kept because their drive is not connected.");
 				return 0;
 			});
 
@@ -62,10 +77,8 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(confirmOpt);
 
 			cmd.SetAction(async (parseResult, ct) => {
-				var db = parseResult.GetValue(SharedOptions.Database);
-				if (db != null) DatabaseUtils.CustomDatabaseFolder = db;
-
-				await ScanEngine.LoadDatabase();
+				if (!await LoadDatabase(parseResult))
+					return 1;
 				int count = DatabaseUtils.Database.Count;
 				Console.Error.WriteLine($"Database loaded: {count:N0} entries.");
 
@@ -113,10 +126,8 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(SharedOptions.Database);
 
 			cmd.SetAction(async (parseResult, ct) => {
-				var db = parseResult.GetValue(SharedOptions.Database);
-				if (db != null) DatabaseUtils.CustomDatabaseFolder = db;
-
-				await ScanEngine.LoadDatabase();
+				if (!await LoadDatabase(parseResult))
+					return 1;
 				int count = DatabaseUtils.Database.Count;
 				Console.Error.WriteLine($"Database loaded: {count:N0} entries.");
 
@@ -160,10 +171,8 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(SharedOptions.Database);
 
 			cmd.SetAction(async (parseResult, ct) => {
-				var db = parseResult.GetValue(SharedOptions.Database);
-				if (db != null) DatabaseUtils.CustomDatabaseFolder = db;
-
-				await ScanEngine.LoadDatabase();
+				if (!await LoadDatabase(parseResult))
+					return 1;
 				int count = DatabaseUtils.Database.Count;
 				Console.Error.WriteLine($"Database loaded: {count:N0} entries.");
 

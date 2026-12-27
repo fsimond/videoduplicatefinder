@@ -34,6 +34,10 @@ namespace VDF.CLI.Commands {
 				// would make the inclusion filter skip every database entry (0 results, #790).
 				if (engine.Settings.IncludeList.Count == 0)
 					engine.Settings.ScanAgainstEntireDatabase = true;
+				if (ScanRunner.DatabaseFolderProblem(engine.Settings.CustomDatabaseFolder) is { } folderProblem) {
+					Console.Error.WriteLine(folderProblem);
+					return 1;
+				}
 				ScanRunner.WireProgress(engine);
 
 				// Compare-time AI needs: the union pass only reads embeddings cached by the
@@ -54,6 +58,7 @@ namespace VDF.CLI.Commands {
 				else {
 					Console.Write(output);
 				}
+				return 0;
 			});
 
 			return cmd;

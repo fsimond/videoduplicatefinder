@@ -403,6 +403,15 @@ namespace VDF.Core {
 				isDuplicate = false;
 			}
 
+			// ── One file, two paths ─────────────────────────────────────────
+			if (isDuplicate && AreSameEntry(a.Path, b.Path)) {
+				sb.AppendLine("--- Same file check ---");
+				sb.AppendLine("FAIL — both paths lead to the same file, for example through a junction, a symbolic link or a network path.");
+				failures.Add("Both paths lead to the same file, so there is only one copy.");
+				sb.AppendLine();
+				isDuplicate = false;
+			}
+
 			bool detected = isDuplicate && durationPassed && folderPassed;
 
 			// ── Partial clip detection ──────────────────────────────────────

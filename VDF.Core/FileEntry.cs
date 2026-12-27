@@ -61,6 +61,9 @@ namespace VDF.Core {
 		/// </summary>
 		internal static FileEntry CreateLookupKey(string path) => new() { _Path = System.IO.Path.GetFullPath(path) };
 
+		/// <summary>False when no frame and no audio fingerprint was ever read, so the entry cannot match anything.</summary>
+		internal bool HasComparableData() => AudioFingerprint != null || grayBytes?.Values.Any(frame => frame != null) == true;
+
 		[MemoryPackInclude, MemoryPackOrder(0)]
 		internal string _Path;
 		[MemoryPackIgnore]

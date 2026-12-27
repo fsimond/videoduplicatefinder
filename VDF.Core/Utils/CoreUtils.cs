@@ -63,6 +63,19 @@ namespace VDF.Core.Utils {
 			}
 		}
 
+		/// <summary>
+		/// True when a database folder is configured but not there, for example because its drive is not
+		/// connected. The default database must not take its place unnoticed: a scan would start the library
+		/// over, and maintenance would clean or clear the wrong one.
+		/// </summary>
+		public static bool IsDatabaseFolderMissing(string? customFolder) =>
+			!string.IsNullOrWhiteSpace(customFolder) && !Directory.Exists(customFolder);
+
+		public static void ThrowIfDatabaseFolderMissing(string? customFolder) {
+			if (IsDatabaseFolderMissing(customFolder))
+				throw new DirectoryNotFoundException($"The database folder '{customFolder}' does not exist. Connect its drive, create the folder, or choose another one.");
+		}
+
 		public static string ResolveDatabaseFolder(string? customFolder) {
 			if (Directory.Exists(customFolder))
 				return customFolder!;

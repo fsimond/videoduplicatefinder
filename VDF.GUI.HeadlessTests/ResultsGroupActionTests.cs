@@ -14,9 +14,11 @@
 // */
 //
 
+using System.Reactive;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.VisualTree;
+using ReactiveUI;
 using VDF.Core.ViewModels;
 using VDF.GUI.ViewModels;
 
@@ -87,6 +89,41 @@ public sealed class ResultsGroupActionTests : IDisposable {
 
 		Assert.False(source.Checked);
 		Assert.True(clip.Checked);
+	});
+
+	/// <summary>
+	/// The best copy is on a drive that is not connected, or gone: it cannot be what is left, or the last file
+	/// on disk would be checked for deletion.
+	/// </summary>
+	[Theory]
+	[InlineData(nameof(MainWindowVM.CheckWhenIdenticalCommand))]
+	[InlineData(nameof(MainWindowVM.CheckWhenIdenticalButSizeCommand))]
+	[InlineData(nameof(MainWindowVM.CheckOldestCommand))]
+	[InlineData(nameof(MainWindowVM.CheckNewestCommand))]
+	public Task SelectionCommands_LeaveAFileUncheckedThatIsOnDisk(string command) => HeadlessUi.Run(() => {
+		foreach (int missing in new[] { 0, 1, 2 }) {
+			var vm = new MainWindowVM();
+			Guid group = Guid.NewGuid();
+			var items = Enumerable.Range(0, 3).Select(i => Add(vm, group, $"{missing}{i}.mp4", exists: i != missing)).ToList();
+
+			((ReactiveCommand<Unit, Unit>)typeof(MainWindowVM).GetProperty(command)!.GetValue(vm)!).Execute().Subscribe();
+
+			Assert.Equal(2, items.Count(i => i.Checked));
+			Assert.True(items[missing].Checked);
+		}
+	});
+
+	[Fact]
+	public Task KeepBestInGroup_WithOnlyAClipLeftOnDisk_ChecksNothing() => HeadlessUi.Run(() => {
+		var vm = new MainWindowVM();
+		Guid group = Guid.NewGuid();
+		var source = Add(vm, group, "movie.mp4", exists: false);
+		var clip = Add(vm, group, "clip.mp4");
+		clip.ItemInfo.Flags = VDF.Core.DuplicateFlags.PartialClip;
+
+		vm.KeepBestInGroup(group);
+
+		Assert.False(source.Checked || clip.Checked);
 	});
 
 	[Fact]

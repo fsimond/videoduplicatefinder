@@ -24,7 +24,10 @@ namespace VDF.Web.Services {
 	/// <summary>Outcome of a batch file operation (delete / move / link).</summary>
 	public sealed class FileOpResult {
 		public int Done;
+		/// <summary>Files that are still where they were.</summary>
 		public int Failed;
+		/// <summary>Files that were not on disk to begin with; only their entries were removed.</summary>
+		public int Missing;
 		public long FreedBytes;
 		public List<string> Errors { get; } = new();
 	}
@@ -50,6 +53,7 @@ namespace VDF.Web.Services {
 		CancellationTokenSource _cts = new();
 		readonly object _startStopLock = new();
 		bool _engineStarted;
+		bool _maintainingDatabase;
 		/// <summary>Tests swap the download.</summary>
 		internal Func<CancellationToken, Task> DownloadAiComponents = token => VDF.Core.AI.AiComponents.DownloadAsync(null, token);
 
@@ -117,9 +121,17 @@ namespace VDF.Web.Services {
 		}
 
 		public async Task StartScanAndCompare() {
-			if (State == ScanState.Scanning || State == ScanState.Comparing) return;
-			_cts = new CancellationTokenSource();
-			State = ScanState.Scanning;
+			lock (_startStopLock) {
+				if (State == ScanState.Scanning || State == ScanState.Comparing) return;
+				if (!_maintainingDatabase && !FileOpRunning) {
+					_cts = new CancellationTokenSource();
+					State = ScanState.Scanning;
+				}
+			}
+			if (State != ScanState.Scanning) {
+				SetError(new InvalidOperationException("A file operation or a database cleanup is running. Start the scan when it is done."));
+				return;
+			}
 			ErrorMessage = null;
 			LastProgress = null;
 			FilesHashed = 0;
@@ -127,6 +139,7 @@ namespace VDF.Web.Services {
 			ClearThumbnailCaches();
 			Notify();
 			try {
+				CoreUtils.ThrowIfDatabaseFolderMissing(_engine.Settings.CustomDatabaseFolder);
 				// Headless first-use AI component download, like the CLI — PrepareSearch
 				// fails fast on missing components otherwise. Must be awaited, never
 				// blocked on: this runs on the Blazor circuit's synchronization context,
@@ -218,9 +231,16 @@ namespace VDF.Web.Services {
 		public int FileOpCurrent { get; private set; }
 		public int FileOpMax { get; private set; }
 
-		bool TryBeginFileOp(string verb, int max) {
-			if (FileOpRunning || max == 0) return false;
-			FileOpRunning = true;
+		bool TryBeginFileOp(string verb, int max, FileOpResult result) {
+			if (max == 0) return false;
+			lock (_startStopLock) {
+				if (FileOpRunning || _maintainingDatabase) {
+					result.Failed = max;
+					result.Errors.Add("another file operation or a database cleanup is running. Try again when it is done");
+					return false;
+				}
+				FileOpRunning = true;
+			}
 			FileOpVerb = verb;
 			FileOpCurrent = 0;
 			FileOpMax = max;
@@ -234,81 +254,85 @@ namespace VDF.Web.Services {
 			Notify();
 		}
 
-		/// <summary>Deletes files from disk and removes them from results and the scan database.</summary>
-		public async Task<FileOpResult> DeleteItemsAsync(IEnumerable<DuplicateItem> items, bool permanent) {
+		/// <summary>
+		/// Deletes files from disk and removes them from results and the scan database. A file stays when the trash
+		/// does not take it, and when none of the unselected files of its group is another copy.
+		/// </summary>
+		public Task<FileOpResult> DeleteItemsAsync(IEnumerable<DuplicateItem> items, bool permanent) =>
+			RunDiskOperationAsync(items, permanent ? DiskDeletion.Mode.Permanently : DiskDeletion.Mode.Trash,
+				permanent ? "Deleting" : "Moving to trash");
+
+		/// <summary>
+		/// Replaces each selected file with a hardlink or symlink to the kept file of its
+		/// group (the highest-similarity unselected member that still exists on disk).
+		/// </summary>
+		public Task<FileOpResult> CreateLinksAsync(IEnumerable<DuplicateItem> items, bool hardLinks) =>
+			RunDiskOperationAsync(items, hardLinks ? DiskDeletion.Mode.HardLink : DiskDeletion.Mode.SymbolicLink,
+				hardLinks ? "Creating hardlinks" : "Creating symlinks");
+
+		async Task<FileOpResult> RunDiskOperationAsync(IEnumerable<DuplicateItem> items, DiskDeletion.Mode mode, string verb) {
 			var list = items.ToList();
 			var result = new FileOpResult();
-			if (!TryBeginFileOp(permanent ? "Deleting" : "Moving to trash", list.Count))
+			if (!TryBeginFileOp(verb, list.Count, result))
 				return result;
 			try {
 				await Task.Run(() => {
-					// Windows: recycle the whole batch in one shell call — one
-					// SHFileOperation per file pays the full shell round-trip each time.
-					var batchRecycled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-					if (!permanent && OperatingSystem.IsWindows()) {
-						var existing = list.Where(d => File.Exists(d.Path)).Select(d => d.Path).ToList();
-						if (existing.Count > 0) {
-							var fs = new FileUtils.SHFILEOPSTRUCT {
-								wFunc = FileUtils.FileOperationType.FO_DELETE,
-								pFrom = string.Join('\0', existing) + "\0\0",
-								fFlags = FileUtils.FileOperationFlags.FOF_ALLOWUNDO |
-										 FileUtils.FileOperationFlags.FOF_NOCONFIRMATION |
-										 FileUtils.FileOperationFlags.FOF_NOERRORUI |
-										 FileUtils.FileOperationFlags.FOF_SILENT
-							};
-							int shResult = FileUtils.SHFileOperation(ref fs);
-							if (shResult != 0)
-								Logger.Instance.Warn($"SHFileOperation returned {shResult:X} for a batch of {existing.Count} file(s); checking which files were actually recycled.");
-							foreach (var p in existing)
-								batchRecycled.Add(p);
-						}
-					}
+					var selected = list.ToHashSet();
+					var keptPaths = _engine.Duplicates
+						.Where(d => !selected.Contains(d))
+						.GroupBy(d => d.GroupId)
+						.ToDictionary(g => g.Key, g => g.OrderByDescending(d => d.Similarity).Select(d => d.Path).ToList());
 
+					int withoutTrash = 0, lastCopies = 0;
 					var sw = System.Diagnostics.Stopwatch.StartNew();
-					foreach (var item in list) {
-						try {
-							bool exists = File.Exists(item.Path);
-							if (!exists) {
-								if (batchRecycled.Contains(item.Path))
-									result.FreedBytes += Math.Max(0, item.SizeLong);
-								// Already gone — still remove the entry and database record.
-							}
-							else if (permanent) {
-								File.Delete(item.Path);
-								result.FreedBytes += Math.Max(0, item.SizeLong);
-							}
-							else if (OperatingSystem.IsWindows()) {
-								// The batch ran but this file is still there.
-								throw new IOException("the shell did not move the file to the recycle bin");
-							}
-							else {
-								// System trash, falling back to permanent delete (e.g.
-								// cross-filesystem files where trashing means a full copy).
-								if (!FileUtils.MoveToTrash(item.Path))
-									File.Delete(item.Path);
-								result.FreedBytes += Math.Max(0, item.SizeLong);
-							}
-							_engine.Duplicates.Remove(item);
-							// Path-only entry — FileEntry(string) stats the file and throws once it's gone.
-							ScanEngine.RemoveFromDatabase(new FileEntry { Path = item.Path });
+					DiskDeletion.Run(list, mode, d => d.Path, d => keptPaths.GetValueOrDefault(d.GroupId) ?? [], (item, outcome) => {
+						switch (outcome.Outcome) {
+						case DiskDeletion.Outcome.Deleted:
 							result.Done++;
-						}
-						catch (Exception ex) {
-							result.Errors.Add($"{Path.GetFileName(item.Path)}: {ex.Message}");
+							result.FreedBytes += Math.Max(0, item.SizeLong);
+							if (outcome.Message != null)
+								result.Errors.Add($"{Path.GetFileName(item.Path)}: {outcome.Message}");
+							RemoveEntry(item);
+							break;
+						case DiskDeletion.Outcome.Missing:
+							// Already gone, so only the entry and the database record are removed.
+							result.Missing++;
+							RemoveEntry(item);
+							break;
+						case DiskDeletion.Outcome.NoTrash:
+							withoutTrash++;
+							break;
+						case DiskDeletion.Outcome.LastCopy:
+							lastCopies++;
+							break;
+						default:
 							result.Failed++;
+							result.Errors.Add($"{Path.GetFileName(item.Path)}: {outcome.Message}");
+							break;
 						}
-						finally {
-							FileOpCurrent++;
-							if (sw.ElapsedMilliseconds >= 100) { sw.Restart(); Notify(); }
-						}
-					}
-					if (result.Done > 0)
+						FileOpCurrent++;
+						if (sw.ElapsedMilliseconds >= 100) { sw.Restart(); Notify(); }
+					});
+
+					result.Failed += withoutTrash + lastCopies;
+					if (withoutTrash > 0)
+						result.Errors.Insert(0, $"{withoutTrash} file(s) cannot be moved to the trash and are still there. Use \"Delete permanently\" for them");
+					if (lastCopies > 0)
+						result.Errors.Insert(0, $"{lastCopies} file(s) are still there because no other copy was found: the unselected files of the group are missing, on a drive that is not connected, or the same file under another path" +
+							(mode is DiskDeletion.Mode.Trash or DiskDeletion.Mode.Permanently ? ". Select the whole group to delete it anyway" : string.Empty));
+					if (result.Done + result.Missing > 0)
 						ScanEngine.SaveDatabase();
 					DropSingletonGroups();
 				});
 			}
 			finally { EndFileOp(); }
 			return result;
+
+			void RemoveEntry(DuplicateItem item) {
+				_engine.Duplicates.Remove(item);
+				// Path-only entry — FileEntry(string) stats the file and throws once it's gone.
+				ScanEngine.RemoveFromDatabase(new FileEntry { Path = item.Path });
+			}
 		}
 
 		/// <summary>Moves files to a destination folder and updates the scan database paths.</summary>
@@ -320,7 +344,7 @@ namespace VDF.Web.Services {
 				result.Errors.Add($"Cannot create destination folder: {ex.Message}");
 				return result;
 			}
-			if (!TryBeginFileOp("Moving", list.Count))
+			if (!TryBeginFileOp("Moving", list.Count, result))
 				return result;
 			try {
 				await Task.Run(() => {
@@ -358,78 +382,40 @@ namespace VDF.Web.Services {
 			return result;
 		}
 
-		/// <summary>
-		/// Replaces each selected file with a hardlink or symlink to the kept file of its
-		/// group (the highest-similarity unselected member that still exists on disk).
-		/// </summary>
-		public async Task<FileOpResult> CreateLinksAsync(IEnumerable<DuplicateItem> items, bool hardLinks) {
-			var list = items.ToList();
-			var result = new FileOpResult();
-			if (!TryBeginFileOp(hardLinks ? "Creating hardlinks" : "Creating symlinks", list.Count))
-				return result;
-			try {
-				await Task.Run(() => {
-					var selected = list.ToHashSet();
-					var keeperByGroup = _engine.Duplicates
-						.Where(d => !selected.Contains(d))
-						.GroupBy(d => d.GroupId)
-						.ToDictionary(g => g.Key, g => g.OrderByDescending(d => d.Similarity).FirstOrDefault(d => File.Exists(d.Path)));
-
-					var sw = System.Diagnostics.Stopwatch.StartNew();
-					foreach (var item in list) {
-						try {
-							if (!File.Exists(item.Path)) {
-								// Already gone — still remove the entry and database record.
-							}
-							else {
-								keeperByGroup.TryGetValue(item.GroupId, out var keeper);
-								if (keeper == null)
-									throw new IOException("no unselected file is left in this group to link to");
-								long size = Math.Max(0, item.SizeLong);
-								// The link target path must be free before the link can be created.
-								File.Delete(item.Path);
-								if (hardLinks)
-									HardLinkUtils.CreateHardLink(item.Path, keeper.Path);
-								else
-									File.CreateSymbolicLink(item.Path, keeper.Path);
-								result.FreedBytes += size;
-							}
-							_engine.Duplicates.Remove(item);
-							ScanEngine.RemoveFromDatabase(new FileEntry { Path = item.Path });
-							result.Done++;
-						}
-						catch (Exception ex) {
-							result.Errors.Add($"{Path.GetFileName(item.Path)}: {ex.Message}");
-							result.Failed++;
-						}
-						finally {
-							FileOpCurrent++;
-							if (sw.ElapsedMilliseconds >= 100) { sw.Restart(); Notify(); }
-						}
-					}
-					if (result.Done > 0)
-						ScanEngine.SaveDatabase();
-					DropSingletonGroups();
-				});
-			}
-			finally { EndFileOp(); }
-			return result;
-		}
-
 		/// <summary>Removes database entries for files that no longer exist or have errors.</summary>
-		public async Task<int> CleanDatabaseAsync() {
-			await ScanEngine.LoadDatabase();
-			int before = DatabaseEntryCount;
-			await Task.Run(() => _engine.CleanupDatabase());
-			return before - DatabaseEntryCount;
-		}
+		/// <returns>How many entries were removed and how many stayed because their drive is not connected.</returns>
+		public Task<(int Removed, int Offline)> CleanDatabaseAsync() => MaintainDatabaseAsync(_engine.CleanupDatabase);
 
 		/// <summary>Wipes all entries from the scan database.</summary>
 		public async Task ClearDatabaseAsync() {
-			await ScanEngine.LoadDatabase();
-			ScanEngine.ClearDatabase();
+			await MaintainDatabaseAsync(() => {
+				ScanEngine.ClearDatabase();
+				return Task.FromResult(true);
+			});
 			_engine.Duplicates.Clear();
 			Notify();
+		}
+
+		/// <summary>
+		/// Loads the database of the folder in the settings, which is not in memory before the first scan, and
+		/// works on it. Never during a scan, which has its own unsaved work in that memory.
+		/// </summary>
+		async Task<T> MaintainDatabaseAsync<T>(Func<Task<T>> work) {
+			lock (_startStopLock) {
+				if (_maintainingDatabase || FileOpRunning || State is ScanState.Scanning or ScanState.Comparing)
+					throw new InvalidOperationException("The database is in use. Try again when the scan or the file operation is done.");
+				_maintainingDatabase = true;
+			}
+			try {
+				CoreUtils.ThrowIfDatabaseFolderMissing(Settings.CustomDatabaseFolder);
+				if (!await ScanEngine.LoadDatabase(Settings.CustomDatabaseFolder))
+					throw new InvalidDataException("The database could not be read. See the log for details.");
+				return await work();
+			}
+			finally {
+				lock (_startStopLock)
+					_maintainingDatabase = false;
+			}
 		}
 
 		/// <summary>Number of file entries currently stored in the scan database.</summary>
