@@ -61,7 +61,13 @@
 
 @if (Scan.State == ScanState.Scanning || Scan.State == ScanState.Comparing) {
     <div class="progress-section">
-        @if (Scan.State == ScanState.Scanning) {
+        @if (Scan.Stopping) {
+            <p class="state-label">
+                <span class="spinner"></span>
+                Stopping and saving the files done so far...
+            </p>
+        }
+        else if (Scan.State == ScanState.Scanning) {
             <p class="state-label">Hashing files...</p>
             @if (Scan.LastProgress is { } p && p.Max > 0) {
                 int pct = (int)(100L * p.Current / p.Max);
@@ -85,9 +91,9 @@
             <p class="comparing-note">This may take a while depending on library size.</p>
         }
         <div class="actions">
-            <button @onclick="Scan.Pause">Pause</button>
-            <button @onclick="Scan.Resume">Resume</button>
-            <button class="danger" @onclick="Scan.Stop">Stop</button>
+            <button @onclick="Scan.Pause" disabled="@Scan.Stopping">Pause</button>
+            <button @onclick="Scan.Resume" disabled="@Scan.Stopping">Resume</button>
+            <button class="danger" @onclick="Scan.Stop" disabled="@Scan.Stopping">Stop</button>
         </div>
     </div>
 }

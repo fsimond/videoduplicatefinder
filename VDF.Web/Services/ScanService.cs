@@ -48,8 +48,14 @@ namespace VDF.Web.Services {
 		readonly ScanEngine _engine = new();
 		readonly WebSettingsService _settingsService;
 		CancellationTokenSource _cts = new();
+		readonly object _startStopLock = new();
+		bool _engineStarted;
+		/// <summary>Tests swap the download.</summary>
+		internal Func<CancellationToken, Task> DownloadAiComponents = token => VDF.Core.AI.AiComponents.DownloadAsync(null, token);
 
 		public ScanState State { get; private set; } = ScanState.Idle;
+		/// <summary>Stop was asked for, but the scan has not ended yet.</summary>
+		public bool Stopping { get; private set; }
 		public string? ErrorMessage { get; private set; }
 		public ScanProgressArgs? LastProgress { get; private set; }
 		/// <summary>Total files hashed (captured when BuildingHashesDone fires).</summary>
@@ -94,18 +100,20 @@ namespace VDF.Web.Services {
 				};
 				Notify();
 			};
-			_engine.ScanDone += (_, _) => {
-				// Skip low-res thumbnail retrieval — WebUI loads HQ thumbnails on demand
-				// via the /thumbnail/hq endpoint. This makes results available immediately.
-				State = ScanState.Done;
+			// Skip low-res thumbnail retrieval — WebUI loads HQ thumbnails on demand
+			// via the /thumbnail/hq endpoint. This makes results available immediately.
+			_engine.ScanDone += (_, _) => EndScan(ScanState.Done);
+			_engine.ScanAborted += (_, _) => EndScan(ScanState.Aborted);
+		}
+
+		void EndScan(ScanState result) {
+			lock (_startStopLock) {
+				_engineStarted = false;
+				Stopping = false;
 				LastProgress = null;
-				Notify();
-			};
-			_engine.ScanAborted += (_, _) => {
-				State = ScanState.Aborted;
-				LastProgress = null;
-				Notify();
-			};
+				State = result;
+			}
+			Notify();
 		}
 
 		public async Task StartScanAndCompare() {
@@ -127,9 +135,17 @@ namespace VDF.Web.Services {
 				if (_engine.Settings.NeedsAiComponents &&
 					!VDF.Core.AI.AiComponents.IsReady) {
 					VDF.Core.Utils.Logger.Instance.Info("Downloading AI components (ONNX Runtime + model, ~140 MB)...");
-					await VDF.Core.AI.AiComponents.DownloadAsync(null, _cts.Token);
+					await DownloadAiComponents(_cts.Token);
 				}
-				_engine.StartSearch();
+				lock (_startStopLock) {
+					_cts.Token.ThrowIfCancellationRequested();
+					_engineStarted = true;
+					_engine.StartSearch();
+				}
+			}
+			catch (OperationCanceledException) when (_cts.IsCancellationRequested) {
+				EndScan(ScanState.Aborted); // stopped during the download
+				return;
 			}
 			catch (Exception ex) {
 				SetError(ex);
@@ -140,18 +156,23 @@ namespace VDF.Web.Services {
 
 		/// <summary>Called from global exception handlers to surface post-await async void exceptions.</summary>
 		public void SetError(Exception ex) {
-			State = ScanState.Error;
 			ErrorMessage = ex.Message;
-			LastProgress = null;
-			Notify();
+			EndScan(ScanState.Error);
 		}
 
 		public void Pause() => _engine.Pause();
 		public void Resume() => _engine.Resume();
 
+		/// <summary>Asks the scan to stop. <see cref="State"/> changes once it has ended and saved its work.</summary>
 		public void Stop() {
-			_engine.Stop();
-			_cts.Cancel();
+			lock (_startStopLock) {
+				if (State != ScanState.Scanning && State != ScanState.Comparing) return;
+				Stopping = true;
+				_cts.Cancel();
+				if (_engineStarted)
+					_engine.Stop();
+			}
+			Notify();
 		}
 
 		public bool SaveSettings() => _settingsService.Save(_engine.Settings);

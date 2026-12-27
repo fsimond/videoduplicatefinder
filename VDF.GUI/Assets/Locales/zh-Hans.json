@@ -721,6 +721,7 @@
 	"Scan.Pause": "暂停",
 	"Scan.Resume": "继续",
 	"Scan.Stop": "停止",
+	"Scan.Stopping": "正在停止…",
 	"Scan.PauseNote": "暂停会保存进度。",
 	"Setup.Drop.Bold": "将文件夹拖到此处",
 	"Setup.Drop.Text": "以包含它们 — 按住 Alt 则排除 · 或",

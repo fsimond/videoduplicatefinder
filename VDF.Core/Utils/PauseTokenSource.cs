@@ -51,7 +51,8 @@ namespace VDF.Core.Utils {
 		public bool TryWaitWhilePaused(CancellationToken cancellationToken = default) {
 			try {
 				resumeEvent.Wait(cancellationToken);
-				return true;
+				// Stop cancels and then resumes: a worker that wakes up from the resume must not go on.
+				return !cancellationToken.IsCancellationRequested;
 			}
 			catch (OperationCanceledException) {
 				return false;

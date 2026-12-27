@@ -43,6 +43,7 @@ public class CrashQuarantineTests {
 		Assert.Equal(1, flagged);
 		Assert.True(entry.Flags.Has(EntryFlags.ThumbnailError));
 		Assert.False(entry.Flags.Has(EntryFlags.AudioFingerprintError));
+		Assert.True(ScanEngine.SkipsFailedSampling(entry, alwaysRetryFailedSampling: false));
 	}
 
 	[Fact]

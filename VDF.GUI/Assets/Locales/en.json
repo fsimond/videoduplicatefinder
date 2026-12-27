@@ -721,6 +721,7 @@
 	"Scan.Pause": "Pause",
 	"Scan.Resume": "Resume",
 	"Scan.Stop": "Stop",
+	"Scan.Stopping": "Stopping…",
 	"Scan.PauseNote": "Pause saves your progress.",
 	"Setup.Drop.Bold": "Drop folders here",
 	"Setup.Drop.Text": "to include them — hold Alt to exclude · or",

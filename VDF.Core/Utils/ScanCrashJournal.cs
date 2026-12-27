@@ -80,9 +80,10 @@ namespace VDF.Core.Utils {
 		}
 
 		/// <summary>
-		/// True while native decoding runs in decode worker processes: nothing this process
-		/// decodes can crash it then (a worker crash is attributed to its file directly), so
-		/// <see cref="Begin"/>/<see cref="End"/> skip their file writes.
+		/// True while native decoding runs in decode worker processes, or FFmpeg itself in its own
+		/// process: nothing this process decodes can crash it then (a worker crash is attributed to
+		/// its file directly), so <see cref="Begin"/>/<see cref="End"/> skip their file writes. A
+		/// power cut or a killed VDF would only have left notes that blame healthy files.
 		/// </summary>
 		internal static volatile bool Suspended;
 

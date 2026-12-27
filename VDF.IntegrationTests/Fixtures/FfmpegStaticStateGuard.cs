@@ -27,6 +27,7 @@ sealed class FfmpegStaticStateGuard : IDisposable {
 	readonly string _customArgs;
 	readonly bool _fastAnalysisDecode;
 	readonly VDF.Core.FFTools.DecodeWorker.DecodeWorkerPool? _decodeWorkers;
+	readonly (int Run, int Retry) _timeLimits;
 
 	public FfmpegStaticStateGuard() {
 		_useNativeBinding = FfmpegEngine.UseNativeBinding;
@@ -34,6 +35,7 @@ sealed class FfmpegStaticStateGuard : IDisposable {
 		_customArgs = FfmpegEngine.CustomFFArguments;
 		_fastAnalysisDecode = FfmpegEngine.FastAnalysisDecode;
 		_decodeWorkers = FfmpegEngine.DecodeWorkers;
+		_timeLimits = (FFToolsUtils.FileRunTimeoutMs, FFToolsUtils.FileRetryTimeoutMs);
 	}
 
 	public void Dispose() {
@@ -42,5 +44,6 @@ sealed class FfmpegStaticStateGuard : IDisposable {
 		FfmpegEngine.CustomFFArguments = _customArgs;
 		FfmpegEngine.FastAnalysisDecode = _fastAnalysisDecode;
 		FfmpegEngine.DecodeWorkers = _decodeWorkers;
+		(FFToolsUtils.FileRunTimeoutMs, FFToolsUtils.FileRetryTimeoutMs) = _timeLimits;
 	}
 }

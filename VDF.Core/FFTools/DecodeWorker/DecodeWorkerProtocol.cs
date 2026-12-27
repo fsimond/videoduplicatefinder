@@ -26,7 +26,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		internal const string WorkerArgument = "--vdf-decode-worker";
 		internal const uint HelloMagic = 0x57464456; // "VDFW"
 		/// <summary>Bumped on any incompatible change; client and worker are the same build anyway.</summary>
-		internal const int ProtocolVersion = 3;
+		internal const int ProtocolVersion = 4;
 
 		internal enum RequestKind : byte {
 			ProbeAndSample = 1,

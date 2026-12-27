@@ -45,6 +45,9 @@ namespace VDF.GUI.ViewModels {
 				case nameof(IsScanning) when IsScanning:
 					scanProgressAnnouncer.Reset();
 					break;
+				case nameof(IsStopping) when IsStopping:
+					Announce(ScanStageText, interrupt: true);
+					break;
 				}
 				if (e.PropertyName is nameof(IsBusy) or nameof(IsScanning) or nameof(IsBusyOverlayText))
 					QueueBusyAnnouncement();

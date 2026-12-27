@@ -121,6 +121,7 @@ namespace VDF.GUI.ViewModels {
 			set {
 				if (value == _IsScanning) return;
 				this.RaiseAndSetIfChanged(ref _IsScanning, value);
+				IsStopping = false;
 				RaiseScannerStateChanged();
 				// Back on the Setup screen (scan aborted/stopped with no results):
 				// refresh folder stats — the database may have grown meanwhile.
@@ -725,7 +726,8 @@ namespace VDF.GUI.ViewModels {
 				TimeElapsed = e.Elapsed.Format();
 				ScanProgressMaxValue = e.MaxPosition;
 				ScanDrives.Update(e.Drives, DateTime.UtcNow);
-				AnnounceScanProgress(e, DateTime.UtcNow);
+				if (!IsStopping)
+					AnnounceScanProgress(e, DateTime.UtcNow);
 			});
 
 		void Scanner_ScanAborted(object? sender, EventArgs e) =>
@@ -1789,7 +1791,7 @@ Non-Windows setup:
 
 		IObservable<bool> CanPauseScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
-			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, (a, b) => a && !b);
+			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, x => x.IsStopping, (a, b, c) => a && !b && !c);
 		}
 
 		public ReactiveCommand<Unit, Unit> ResumeScanCommand => ReactiveCommand.Create(() => {
@@ -1799,13 +1801,13 @@ Non-Windows setup:
 
 		IObservable<bool> CanResumeScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
-			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, (a, b) => a && b);
+			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, x => x.IsStopping, (a, b, c) => a && b && !c);
 		}
 
 		public ReactiveCommand<Unit, Unit> StopScanCommand => ReactiveCommand.Create(() => {
 			IsPaused = false;
-			IsBusy = true;
-			IsBusyOverlayText = "Stopping all scan threads...";
+			IsStopping = true;
+			// Can be pressed again to no effect: a disabled button would lose the keyboard focus.
 			Scanner.Stop();
 		}, CanStopScan);
 

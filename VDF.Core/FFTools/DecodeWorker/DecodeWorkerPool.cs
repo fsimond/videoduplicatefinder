@@ -155,7 +155,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		/// also returns the 224x224 embedding frame of every position.
 		/// </summary>
 		internal WorkerSampleResult? ProbeAndSample(string path, MediaInfo? info, List<float> positions,
-			double maxSamplingDurationSeconds, IReadOnlyCollection<double> cachedKeys, bool wantRgb, bool extendedLogging, out WorkerOutcome outcome) {
+			double maxSamplingDurationSeconds, IReadOnlyCollection<double> cachedKeys, bool wantRgb, bool extendedLogging, out WorkerOutcome outcome, CancellationToken cancelToken = default) {
 			var config = DecodeConfig.Current(extendedLogging);
 			return Run(path, w => {
 				w.Write((byte)RequestKind.ProbeAndSample);
@@ -188,7 +188,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 						result.Rgb.Add((key, rgb));
 				}
 				return result;
-			}, DecodeBudget(positions.Count), null, CancellationToken.None, out outcome);
+			}, DecodeBudget(positions.Count), null, cancelToken, out outcome);
 		}
 
 		/// <summary>
@@ -220,10 +220,12 @@ namespace VDF.Core.FFTools.DecodeWorker {
 			}, TimeSpan.FromSeconds(300), onProgress, cancellationToken, out outcome);
 		}
 
-		/// <summary><see cref="FfmpegEngine.GetThumbnail"/> (native, then process) in a worker.</summary>
-		internal byte[]? GetThumbnail(FfmpegSettings settings, bool extendedLogging, out WorkerOutcome outcome) {
+		/// <summary><see cref="FfmpegEngine.GetThumbnail(FfmpegSettings, bool)"/> (native, then process) in a worker.</summary>
+		internal byte[]? GetThumbnail(FfmpegSettings settings, bool extendedLogging, out bool timedOut, out WorkerOutcome outcome, CancellationToken cancelToken = default) {
 			var config = DecodeConfig.Current(extendedLogging);
-			return Run(settings.File, w => {
+			// Room for FFmpeg's own time limits as well, should the native decoder fail.
+			TimeSpan budget = DecodeBudget(1) + 2 * TimeSpan.FromMilliseconds(FFToolsUtils.FileRunTimeoutMs + FFToolsUtils.FileRetryTimeoutMs);
+			var result = Run(settings.File, w => {
 				w.Write((byte)RequestKind.Thumbnail);
 				config.Write(w);
 				w.Write(settings.File);
@@ -234,18 +236,20 @@ namespace VDF.Core.FFTools.DecodeWorker {
 				w.Write(settings.JpegQuality);
 				w.Write(settings.SoftwareDecodeOnly);
 				w.Write(settings.Rgb224);
-			}, ReadBytes, DecodeBudget(1) + TimeSpan.FromSeconds(30), null, CancellationToken.None, out outcome);
+			}, r => (TimedOut: r.ReadBoolean(), Bytes: ReadBytes(r)), budget, null, cancelToken, out outcome);
+			timedOut = result.TimedOut;
+			return result.Bytes;
 		}
 
 		/// <summary><see cref="FfmpegEngine.TryGetImageInfoAndGrayBytes"/> (native only) in a worker.</summary>
-		internal bool TryGetImageInfoAndGrayBytes(string path, bool extendedLogging, out byte[]? gray, out int width, out int height, out WorkerOutcome outcome) {
+		internal bool TryGetImageInfoAndGrayBytes(string path, bool extendedLogging, out byte[]? gray, out int width, out int height, out WorkerOutcome outcome, CancellationToken cancelToken = default) {
 			var config = DecodeConfig.Current(extendedLogging);
 			var result = Run(path, w => {
 				w.Write((byte)RequestKind.ImageGray);
 				config.Write(w);
 				w.Write(path);
 			}, r => (Ok: r.ReadBoolean(), Gray: ReadBytes(r), Width: r.ReadInt32(), Height: r.ReadInt32()),
-				DecodeBudget(1), null, CancellationToken.None, out outcome);
+				DecodeBudget(1), null, cancelToken, out outcome);
 			gray = result.Gray;
 			width = result.Width;
 			height = result.Height;
