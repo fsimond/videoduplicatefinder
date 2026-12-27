@@ -134,7 +134,10 @@ namespace VDF.Core.FFTools.DecodeWorker {
 						else Logger.Instance.Info(message);
 						break;
 					case FrameKind.Progress:
-						onProgress?.Invoke(reader.ReadDouble());
+						// Read before the null check: "onProgress?.Invoke(reader.ReadDouble())" does not
+						// read at all without a listener, and the value was then taken for the next frame.
+						double progress = reader.ReadDouble();
+						onProgress?.Invoke(progress);
 						break;
 					case FrameKind.Result:
 						T result = readResult(reader);
