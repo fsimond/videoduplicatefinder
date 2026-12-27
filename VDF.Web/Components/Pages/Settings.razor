@@ -448,8 +448,9 @@
         _dbBusy = true;
         _dbMsg = null;
         try {
-            int removed = await Scan.CleanDatabaseAsync();
+            var (removed, offline) = await Scan.CleanDatabaseAsync();
             _dbMsg = $"Cleanup complete — {removed} entry(ies) removed.";
+            if (offline > 0) _dbMsg += $" {offline} kept because their drive is not connected.";
             _dbMsgIsError = false;
         }
         catch (Exception ex) {

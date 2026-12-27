@@ -38,6 +38,10 @@ namespace VDF.CLI.Commands {
 					Console.Error.WriteLine(nativeProblem);
 					return 1;
 				}
+				if (ScanRunner.DatabaseFolderProblem(engine.Settings.CustomDatabaseFolder) is { } folderProblem) {
+					Console.Error.WriteLine(folderProblem);
+					return 1;
+				}
 
 				ScanRunner.WireProgress(engine);
 				await ScanRunner.EnsureAiComponentsAsync(engine.Settings, ct);

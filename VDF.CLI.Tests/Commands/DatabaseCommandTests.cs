@@ -206,8 +206,76 @@ public class DatabaseCommandTests {
 		}
 	}
 
+	// Without the drive the custom folder is on, the default database took its place without a word:
+	// "db clear" wiped it, and a scan started the library over in it.
+	[Theory]
+	[InlineData("db clean")]
+	[InlineData("db clear --yes")]
+	[InlineData("db export -o unused.json")]
+	[InlineData("scan --include .")]
+	[InlineData("compare --include .")]
+	[InlineData("scan-and-compare --include .")]
+	public async Task AMissingDatabaseFolder_IsAnError_AndNoOtherDatabaseIsTouched(string command) {
+		string dir = NewTempDir(), missing = Path.Combine(dir, "unplugged");
+		try {
+			SeedDatabase(dir, "to-keep.mp4");
+
+			int exit = await InvokeAsync($"{command} --db \"{missing}\"");
+
+			Assert.Equal(1, exit);
+			Assert.False(Directory.Exists(missing));
+			Assert.True(DatabaseUtils.IsLoaded(dir));
+			Assert.Single(DatabaseUtils.Database);
+		}
+		finally {
+			ResetDatabaseState();
+			TryDelete(dir);
+		}
+	}
+
+	[Theory]
+	[InlineData("db clean")]
+	[InlineData("db clear --yes")]
+	[InlineData("db export -o unused.json")]
+	public async Task AnUnreadableDatabase_IsAnError_AndIsSetAside(string command) {
+		string dir = NewTempDir(), file = Path.Combine(dir, "ScannedFiles.db");
+		try {
+			ResetDatabaseState();
+			File.WriteAllText(file, "This is not a database.");
+
+			int exit = await InvokeAsync($"{command} --db \"{dir}\"");
+
+			Assert.Equal(1, exit);
+			Assert.False(File.Exists(file)); // no empty one in its place
+			Assert.Equal("This is not a database.", File.ReadAllText(Path.Combine(dir, "ScannedFiles._DAMAGED.db")));
+		}
+		finally {
+			ResetDatabaseState();
+			TryDelete(dir);
+		}
+	}
+
+	[Fact]
+	public async Task DbClean_KeepsFilesOfDrivesThatAreNotConnected() {
+		string dir = NewTempDir();
+		try {
+			string offline = OperatingSystem.IsWindows()
+				? $@"{Enumerable.Range('D', 23).Select(c => (char)c).First(c => DriveInfo.GetDrives().All(d => d.Name[0] != c))}:\films\offline.mp4"
+				: "/mnt/vdf-no-such-drive/films/offline.mp4";
+			SeedDatabase(dir, Path.Combine(dir, "deleted.mp4"), offline);
+
+			Assert.Equal(0, await InvokeAsync($"db clean --db \"{dir}\""));
+
+			Assert.Equal(offline, Assert.Single(DatabaseUtils.Database).Path);
+		}
+		finally {
+			ResetDatabaseState();
+			TryDelete(dir);
+		}
+	}
+
 	static Task<int> InvokeAsync(string commandLine) {
-		var root = new RootCommand { DatabaseCommand.Build() };
+		var root = new RootCommand { DatabaseCommand.Build(), ScanCommand.Build(), CompareCommand.Build(), ScanAndCompareCommand.Build() };
 		return root.Parse(commandLine).InvokeAsync();
 	}
 

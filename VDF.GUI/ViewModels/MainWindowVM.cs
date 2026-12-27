@@ -413,7 +413,6 @@ namespace VDF.GUI.ViewModels {
 			Scanner.Progress += Scanner_Progress;
 			Scanner.ThumbnailProgress += Scanner_ThumbnailProgress;
 			Scanner.ThumbnailsRetrieved += Scanner_ThumbnailsRetrieved;
-			Scanner.DatabaseCleaned += Scanner_DatabaseCleaned;
 			Scanner.FilesEnumerated += Scanner_FilesEnumerated;
 			using (var assetStream = AssetLoader.Open(new Uri("avares://VDF.GUI/Assets/icon.png")))
 			using (var assetMs = new MemoryStream()) {
@@ -513,11 +512,14 @@ namespace VDF.GUI.ViewModels {
 		/// and raises the state change once at the end.
 		/// </summary>
 		internal void AddDuplicatesInBulk(IEnumerable<DuplicateItemVM> items) {
+			// Only these two settings put deleted files into the results.
+			var drives = SettingsFile.Instance.RememberDeletedContent || SettingsFile.Instance.IncludeNonExistingFiles ? new DriveCheck() : null;
 			Duplicates.CollectionChanged -= Duplicates_CollectionChanged;
 			int addedChecked = 0;
 			long addedCheckedSize = 0;
 			try {
 				foreach (var item in items) {
+					item.WasDeletedBefore = drives?.Look(item.ItemInfo.Path) == DriveCheck.State.Deleted;
 					item.PropertyChanged += DuplicateItemVM_PropertyChanged;
 					Duplicates.Add(item);
 					// Items can arrive already checked (restored backups); count them
@@ -602,11 +604,6 @@ namespace VDF.GUI.ViewModels {
 
 		void Scanner_FilesEnumerated(object? sender, EventArgs e) => ChangeIsBusyMessage();
 
-		async void Scanner_DatabaseCleaned(object? sender, EventArgs e) {
-			IsBusy = false;
-			await MessageBoxService.Show(App.Lang["Message.DatabaseCleaned"]);
-		}
-
 		public async Task<bool> SaveScanResults() {
 			if (Duplicates.Count == 0 || !SettingsFile.Instance.AskToSaveResultsOnExit) {
 				try { Utils.ThumbCacheHelpers.Provider?.FlushIndex(); } catch { }
@@ -658,6 +655,25 @@ namespace VDF.GUI.ViewModels {
 			RebuildSetupFolders();
 		}
 
+		/// <summary>
+		/// Database maintenance must act on the folder in the settings. The one in memory can be another: it is
+		/// loaded at startup, from the default folder when the configured one is missing, and by every scan.
+		/// </summary>
+		async Task<bool> LoadConfiguredDatabase() {
+			string folder = SettingsFile.Instance.CustomDatabaseFolder;
+			if (CoreUtils.IsDatabaseFolderMissing(folder)) {
+				await MessageBoxService.Show(App.Lang["Message.CustomDatabaseFolderMissing"]);
+				return false;
+			}
+			if (DatabaseUtils.IsLoaded(folder))
+				return true;
+			IsReadyToCompare = false; // a compare without a scan needs the entries that the scan checked
+			if (await ScanEngine.LoadDatabase(folder))
+				return true;
+			await MessageBoxService.Show(App.Lang["Message.LoadDatabaseFailed"]);
+			return false;
+		}
+
 		void CheckScheduledScan() {
 			if (!SettingsFile.Instance.EnableScheduledScan || IsScanning || scheduledScanInProgress)
 				return;
@@ -687,7 +703,7 @@ namespace VDF.GUI.ViewModels {
 
 		void TryStartScheduledScan() {
 			if (IsScanning || IsBusy) return;
-			if (!string.IsNullOrEmpty(SettingsFile.Instance.CustomDatabaseFolder) && !Directory.Exists(SettingsFile.Instance.CustomDatabaseFolder)) {
+			if (CoreUtils.IsDatabaseFolderMissing(SettingsFile.Instance.CustomDatabaseFolder)) {
 				Logger.Instance.Warn(App.Lang["Log.ScheduledScanSkippedMissingDatabaseFolder"]);
 				return;
 			}
@@ -808,17 +824,16 @@ namespace VDF.GUI.ViewModels {
 		// user only has to review and confirm. Offline members (unplugged drive) are shown but
 		// never targeted, and actual deletion always still requires the delete button.
 		void AutoCheckTombstoneMatches() {
+			var (isTombstone, _) = ResultsListBuilder.CreateCachedPathStatus(File.Exists, new DriveCheck().IsConnected);
 			var tombstoneGroups = Duplicates
-				.Where(d => d.IsTombstone)
+				.Where(isTombstone)
 				.Select(d => d.ItemInfo.GroupId)
 				.ToHashSet();
 			if (tombstoneGroups.Count == 0)
 				return;
 			int autoChecked = 0;
 			foreach (var d in Duplicates)
-				if (!d.IsTombstone && !d.IsOffline &&
-					tombstoneGroups.Contains(d.ItemInfo.GroupId) &&
-					File.Exists(d.ItemInfo.Path)) {
+				if (tombstoneGroups.Contains(d.ItemInfo.GroupId) && File.Exists(d.ItemInfo.Path)) {
 					d.Checked = true;
 					autoChecked++;
 				}
@@ -867,16 +882,29 @@ namespace VDF.GUI.ViewModels {
 			})?.Dispose();
 		});
 
-		public ReactiveCommand<Unit, Unit> CleanDatabaseCommand => ReactiveCommand.Create(() => {
+		public ReactiveCommand<Unit, Unit> CleanDatabaseCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await LoadConfiguredDatabase()) return;
+			Scanner.Settings.RememberDeletedContent = SettingsFile.Instance.RememberDeletedContent;
 			IsBusy = true;
 			IsBusyOverlayText = App.Lang["Busy.CleaningDatabase"];
-			Scanner.CleanupDatabase();
+			int offline;
+			try {
+				(_, offline) = await Scanner.CleanupDatabase();
+			}
+			finally {
+				IsBusy = false;
+			}
+			string message = App.Lang["Message.DatabaseCleaned"];
+			if (offline > 0)
+				message += Environment.NewLine + Environment.NewLine + string.Format(App.Lang["Message.DatabaseCleanedOffline"], offline);
+			await MessageBoxService.Show(message);
 		});
 
 		// Removes "ghost" entries: file gone from a MOUNTED drive + no comparable fingerprint data
 		// (tombstones — missing files WITH fingerprints — are untouched; offline drives too).
 		// Count-first so the confirm dialog shows exactly what would be removed.
 		public ReactiveCommand<Unit, Unit> PruneGhostEntriesCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await LoadConfiguredDatabase()) return;
 			int count = await Task.Run(ScanEngine.CountGhostEntries);
 			if (count == 0) {
 				await MessageBoxService.Show(App.Lang["Message.NoGhostEntries"]);
@@ -891,6 +919,7 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		public ReactiveCommand<Unit, Unit> ClearDatabaseCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await LoadConfiguredDatabase()) return;
 			MessageBoxButtons? dlgResult = await MessageBoxService.Show(
 				App.Lang["Message.ClearDatabaseWarning"],
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
@@ -899,11 +928,13 @@ namespace VDF.GUI.ViewModels {
 			await MessageBoxService.Show(App.Lang["Message.Done"]);
 		});
 
-		public static ReactiveCommand<Unit, Unit> EditDataBaseCommand => ReactiveCommand.CreateFromTask(async () => {
+		public ReactiveCommand<Unit, Unit> EditDataBaseCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await LoadConfiguredDatabase()) return;
 			DatabaseViewer dlg = new();
 			bool res = await dlg.ShowDialog<bool>(ApplicationHelpers.MainWindow);
 		});
-		public static ReactiveCommand<Unit, Unit> ImportDataBaseFromJsonCommand => ReactiveCommand.CreateFromTask(async () => {
+		public ReactiveCommand<Unit, Unit> ImportDataBaseFromJsonCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await LoadConfiguredDatabase()) return;
 			var result = await Utils.PickerDialogUtils.OpenFilePicker(new FilePickerOpenOptions() {
 				SuggestedStartLocation = await ApplicationHelpers.MainWindow.StorageProvider.TryGetFolderFromPathAsync(CoreUtils.CurrentFolder),
 				FileTypeFilter = [new FilePickerFileType("Json File") { Patterns = ["*.json"] }]
@@ -919,20 +950,21 @@ namespace VDF.GUI.ViewModels {
 				ScanEngine.SaveDatabase();
 		});
 
-		public static ReactiveCommand<Unit, Unit> ExportDataBaseToJsonCommand => ReactiveCommand.Create(() => {
+		public ReactiveCommand<Unit, Unit> ExportDataBaseToJsonCommand => ReactiveCommand.Create(() => {
 			ExportDbToJson(new JsonSerializerOptions {
 				IncludeFields = true,
 			});
 		});
 
-		public static ReactiveCommand<Unit, Unit> ExportDataBaseToJsonPrettyCommand => ReactiveCommand.Create(() => {
+		public ReactiveCommand<Unit, Unit> ExportDataBaseToJsonPrettyCommand => ReactiveCommand.Create(() => {
 			ExportDbToJson(new JsonSerializerOptions {
 				IncludeFields = true,
 				WriteIndented = true,
 			});
 		});
 
-		async static void ExportDbToJson(JsonSerializerOptions options) {
+		async void ExportDbToJson(JsonSerializerOptions options) {
+			if (!await LoadConfiguredDatabase()) return;
 			var result = await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions() {
 				DefaultExtension = ".json",
 				FileTypeChoices = [new FilePickerFileType("Json Files") { Patterns = ["*.json"] }]
@@ -1590,7 +1622,7 @@ Non-Windows setup:
 		}
 
 		public ReactiveCommand<string, Unit> StartScanCommand => ReactiveCommand.CreateFromTask(async (string command) => {
-			if (!string.IsNullOrEmpty(SettingsFile.Instance.CustomDatabaseFolder) && !Directory.Exists(SettingsFile.Instance.CustomDatabaseFolder)) {
+			if (CoreUtils.IsDatabaseFolderMissing(SettingsFile.Instance.CustomDatabaseFolder)) {
 				await MessageBoxService.Show(App.Lang["Message.CustomDatabaseFolderMissing"]);
 				return;
 			}
@@ -1915,16 +1947,8 @@ Non-Windows setup:
 			var groupItems = Duplicates.Where(d => d.ItemInfo.GroupId == groupId).ToList();
 			if (groupItems.Count < 2) return;
 
-			var keep = VDF.Core.Utils.QualityRanker.PickKeeper(
-				VDF.Core.Utils.QualityRanker.KeeperCandidates(groupItems, d => d.ItemInfo),
-				ActiveQualityCriteria,
-				d => d.ItemInfo.IsImage);
-
 			using var _ = BeginSelectionUndoBatch();
-			keep.Checked = false;
-			foreach (var item in groupItems)
-				if (item.ItemInfo.Path != keep.ItemInfo.Path)
-					item.Checked = true;
+			CheckAllButKeeper(groupItems, items => VDF.Core.Utils.QualityRanker.PickKeeper(items, ActiveQualityCriteria, d => d.ItemInfo.IsImage));
 		}
 
 		/// <summary>
@@ -1961,6 +1985,15 @@ Non-Windows setup:
 									bool blackList = false,
 									bool createSymbolLinksInstead = false,
 									bool permanently = false,
+									bool createHardLinksInstead = false) =>
+			await DeleteAsync(fromDisk, toDelete, blackList, createSymbolLinksInstead, permanently, createHardLinksInstead);
+
+		/// <summary>Deletes, unlists or links files, including all questions to the user.</summary>
+		internal async Task DeleteAsync(bool fromDisk,
+									List<DuplicateItemVM>? toDelete = null,
+									bool blackList = false,
+									bool createSymbolLinksInstead = false,
+									bool permanently = false,
 									bool createHardLinksInstead = false) {
 			if (Duplicates.Count == 0) return;
 			toDelete ??= CheckedItemsToDelete;
@@ -1983,148 +2016,155 @@ Non-Windows setup:
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
 			if (dlgResult != MessageBoxButtons.Yes) return;
 
-			var keepByGroup = Duplicates
-				   .GroupBy(d => d.ItemInfo.GroupId)
-				   .ToDictionary(
-					   g => g.Key,
-					   g => g.FirstOrDefault(x => !x.Checked)
-				   );
+			// What stays of each group. Files that are not checked come first, because links lead to the first one.
+			var deleting = new HashSet<DuplicateItemVM>(toDelete, ReferenceEqualityComparer<DuplicateItemVM>.Instance);
+			var staying = Duplicates.Where(d => !deleting.Contains(d)).OrderBy(d => d.Checked).ToLookup(d => d.ItemInfo.GroupId);
+			var keptPaths = toDelete.Select(d => d.ItemInfo.GroupId).Distinct().ToDictionary(id => id,
+				id => staying[id].Where(d => !d.WasDeletedBefore).Select(d => d.ItemInfo.Path).ToList());
 
 			var actuallyDeleted = new HashSet<DuplicateItemVM>(toDelete.Count, ReferenceEqualityComparer<DuplicateItemVM>.Instance);
+			var lastCopies = new List<DuplicateItemVM>();
+			var withoutTrash = new List<DuplicateItemVM>();
 			// With RememberDeletedContent on, a disk-delete that removes an ENTIRE group (no
-			// unchecked survivor) is a content rejection, not a duplicate cleanup: exactly one
+			// survivor) is a content rejection, not a duplicate cleanup: exactly one
 			// entry stays in the database as the tombstone so a re-download of this content is
 			// caught. This set records the groups that already kept theirs.
 			var tombstonedGroups = new HashSet<Guid>();
 			long freedBytes = 0;
 			int missingOnDisk = 0;
-			int total = toDelete.Count;
-			IsBusy = true;
-			IsBusyOverlayText = string.Format(App.Lang["Busy.Deleting"], 0, total);
 
-			try {
-				// File I/O and database updates run off the UI thread; thousands of
-				// deletions previously froze the window for their full duration.
-				await Task.Run(() => {
-					var progressTimer = Stopwatch.StartNew();
-					int done = 0;
-					void ReportProgress() {
-						if (progressTimer.ElapsedMilliseconds < 300) return;
-						progressTimer.Restart();
-						int current = done;
-						Dispatcher.UIThread.Post(() =>
-							IsBusyOverlayText = string.Format(App.Lang["Busy.Deleting"], current, total));
+			void RemoveEntry(DuplicateItemVM dub) {
+				if (blackList)
+					ScanEngine.BlackListFileEntry(dub.ItemInfo.Path);
+				else {
+					// Only a disk-delete rejects content; remove-from-list/link modes leave
+					// the file (or a survivor) in place, so their entries are dropped as before.
+					bool keepAsTombstone = fromDisk &&
+						SettingsFile.Instance.RememberDeletedContent &&
+						!staying[dub.ItemInfo.GroupId].Any() &&
+						tombstonedGroups.Add(dub.ItemInfo.GroupId);
+					if (!keepAsTombstone)
+						// Path-only entry for the database lookup; FileEntry(string)
+						// stats the file and throws once it's gone.
+						ScanEngine.RemoveFromDatabase(new FileEntry { Path = dub.ItemInfo.Path });
+				}
+				actuallyDeleted.Add(dub);
+			}
+
+			void OnProcessed(DuplicateItemVM dub, DiskDeletion.Result result) {
+				string path = dub.ItemInfo.Path;
+				try {
+					switch (result.Outcome) {
+						case DiskDeletion.Outcome.Deleted:
+							freedBytes += CheckedSizeOf(dub);
+							if (result.Message != null)
+								Logger.Instance.Warn($"'{path}': {result.Message}");
+							RemoveEntry(dub);
+							break;
+						case DiskDeletion.Outcome.Missing:
+							// The entry is still removed from the list and database,
+							// but the user gets told afterwards.
+							missingOnDisk++;
+							Logger.Instance.Warn($"'{path}' no longer exists on disk; removing entry only.");
+							RemoveEntry(dub);
+							break;
+						case DiskDeletion.Outcome.NoTrash:
+							withoutTrash.Add(dub);
+							break;
+						case DiskDeletion.Outcome.LastCopy:
+							Logger.Instance.Warn($"'{path}' was left in place: none of the files to keep is another copy of it. They are missing, on a drive that is not connected, or the same file under another path.");
+							lastCopies.Add(dub);
+							break;
+						default:
+							Logger.Instance.Error($"Failed to delete '{path}': {result.Message}");
+							break;
 					}
+				}
+				catch (Exception ex) {
+					Logger.Instance.Error($"Failed to remove the entry of '{path}': {ex}");
+				}
+			}
 
-					// Windows recycle-bin deletes go through batched shell operations —
-					// one SHFileOperation per file pays the full shell round-trip each
-					// time and is dramatically slower for big batches. Batches run per
-					// CHUNK, interleaved with the per-file accounting below: recycling
-					// the whole selection in one call kept the "Deleting files... 0/N"
-					// overlay frozen for the entire operation (#849 report), because the
-					// shell call IS the deletion and the counting only ran afterwards.
-					// Per-file success is determined by re-checking existence.
-					bool batchedRecycle = fromDisk && !permanently && !createLinks && CoreUtils.IsWindows;
-					DiskDeletion.RunChunked(toDelete, DiskDeletion.RecycleChunkSize, batchedRecycle,
-						d => d.ItemInfo.Path, File.Exists,
-						paths => {
-							var fs = new FileUtils.SHFILEOPSTRUCT {
-								wFunc = FileUtils.FileOperationType.FO_DELETE,
-								pFrom = string.Join('\0', paths) + "\0\0",
-								fFlags = FileUtils.FileOperationFlags.FOF_ALLOWUNDO |
-										 FileUtils.FileOperationFlags.FOF_NOCONFIRMATION |
-										 FileUtils.FileOperationFlags.FOF_NOERRORUI |
-										 FileUtils.FileOperationFlags.FOF_SILENT
-							};
-							int result = FileUtils.SHFileOperation(ref fs);
-							if (result != 0)
-								Logger.Instance.Warn($"SHFileOperation returned {result:X} for a batch of {paths.Count} file(s); checking which files were actually recycled.");
-						},
-						(dub, wasBatchRecycled) => {
-						try {
-							// Path-only entry for the database lookup; FileEntry(string)
-							// stats the file and throws once it's gone.
-							var fe = new FileEntry { Path = dub.ItemInfo.Path };
-
-							if (createLinks) {
-								if (!File.Exists(dub.ItemInfo.Path)) {
-									missingOnDisk++;
-									Logger.Instance.Warn($"'{dub.ItemInfo.Path}' no longer exists on disk; removing entry only.");
-								}
-								else {
-									var keeper = keepByGroup.TryGetValue(dub.ItemInfo.GroupId, out var k) ? k : null;
-									if (keeper == null)
-										throw new Exception($"Cannot create a link for '{dub.ItemInfo.Path}' because all items in this group are selected");
-									if (!File.Exists(keeper.ItemInfo.Path))
-										throw new Exception($"Cannot create a link for '{dub.ItemInfo.Path}' because the file to keep ('{keeper.ItemInfo.Path}') does not exist");
-									// The link target path must be free before the link can be created.
-									File.Delete(dub.ItemInfo.Path);
-									if (createHardLinksInstead)
-										HardLinkUtils.CreateHardLink(dub.ItemInfo.Path, keeper.ItemInfo.Path);
-									else
-										File.CreateSymbolicLink(dub.ItemInfo.Path, keeper.ItemInfo.Path);
-									freedBytes += CheckedSizeOf(dub);
-								}
-							}
-							else if (fromDisk) {
-								switch (DiskDeletion.DeleteOne(dub.ItemInfo.Path, permanently, batchedRecycle,
-										wasBatchRecycled, File.Exists, File.Delete, FileUtils.MoveToTrash)) {
-									case DiskDeletion.Outcome.Deleted:
-									case DiskDeletion.Outcome.AlreadyRecycled:
-										freedBytes += CheckedSizeOf(dub);
-										break;
-									case DiskDeletion.Outcome.MissingEntryOnly:
-										// File was already gone; the entry is still removed from the
-										// list and database, but the user gets told afterwards.
-										missingOnDisk++;
-										Logger.Instance.Warn($"'{dub.ItemInfo.Path}' no longer exists on disk; removing entry only.");
-										break;
-								}
-							}
-
-							if (blackList)
-								ScanEngine.BlackListFileEntry(dub.ItemInfo.Path);
-							else {
-								// Only a disk-delete rejects content; remove-from-list/link modes leave
-								// the file (or a survivor) in place, so their entries are dropped as before.
-								bool keepAsTombstone = fromDisk &&
-									SettingsFile.Instance.RememberDeletedContent &&
-									(!keepByGroup.TryGetValue(dub.ItemInfo.GroupId, out var survivor) || survivor == null) &&
-									tombstonedGroups.Add(dub.ItemInfo.GroupId);
-								if (!keepAsTombstone)
-									ScanEngine.RemoveFromDatabase(fe);
-							}
-
-							actuallyDeleted.Add(dub);
-						}
-						catch (Exception ex) {
-							Logger.Instance.Error($"Failed to delete '{dub.ItemInfo.Path}': {ex.Message}\n{ex.StackTrace}");
-						}
-						finally {
+			// File I/O and database updates run off the UI thread; thousands of
+			// deletions previously froze the window for their full duration.
+			async Task Process(List<DuplicateItemVM> items, DiskDeletion.Mode? mode, bool allowLastCopy = false) {
+				int total = items.Count;
+				IsBusy = true;
+				IsBusyOverlayText = string.Format(App.Lang["Busy.Deleting"], 0, total);
+				try {
+					await Task.Run(() => {
+						var progressTimer = Stopwatch.StartNew();
+						int done = 0;
+						void OnDone(DuplicateItemVM dub, DiskDeletion.Result result) {
+							OnProcessed(dub, result);
 							done++;
-							ReportProgress();
+							if (progressTimer.ElapsedMilliseconds < 300) return;
+							progressTimer.Restart();
+							int current = done;
+							Dispatcher.UIThread.Post(() =>
+								IsBusyOverlayText = string.Format(App.Lang["Busy.Deleting"], current, total));
 						}
+
+						if (mode is { } diskMode)
+							DiskDeletion.Run(items, diskMode, d => d.ItemInfo.Path, d => keptPaths[d.ItemInfo.GroupId], OnDone, allowLastCopy);
+						else
+							foreach (var dub in items)
+								RemoveEntry(dub);
+
+						// Persist the database changes while still off the UI thread. This used
+						// to run last, after the results refresh, on the UI thread - where an
+						// exception in the refresh (dispatcher exceptions are swallowed to keep
+						// the app alive) could silently skip the save.
+						if (actuallyDeleted.Count > 0)
+							ScanEngine.SaveDatabase();
 					});
-
-					if (missingOnDisk > 0)
-						Logger.Instance.Warn($"{missingOnDisk} of {total} selected files were not found on disk; their entries were removed from the results, but no data was deleted for them.");
-
-					// Persist the database changes while still off the UI thread. This used
-					// to run last, after the results refresh, on the UI thread - where an
-					// exception in the refresh (dispatcher exceptions are swallowed to keep
-					// the app alive) could silently skip the save.
-					if (actuallyDeleted.Count > 0)
-						ScanEngine.SaveDatabase();
-				});
+				}
+				finally {
+					IsBusy = false;
+				}
 			}
-			finally {
-				IsBusy = false;
+
+			static async Task<bool> Confirm(string messageKey, List<DuplicateItemVM> items) {
+				const int Shown = 5;
+				string paths = string.Join(Environment.NewLine, items.Take(Shown).Select(d => Bidi.Isolate(d.ItemInfo.Path)));
+				if (items.Count > Shown)
+					paths += Environment.NewLine + "…";
+				return await MessageBoxService.Show(string.Format(App.Lang[messageKey], items.Count, paths),
+					MessageBoxButtons.Yes | MessageBoxButtons.No, defaultButton: MessageBoxButtons.No) == MessageBoxButtons.Yes;
 			}
+
+			DiskDeletion.Mode? firstMode =
+				createHardLinksInstead ? DiskDeletion.Mode.HardLink :
+				createSymbolLinksInstead ? DiskDeletion.Mode.SymbolicLink :
+				!fromDisk ? null :
+				permanently ? DiskDeletion.Mode.Permanently : DiskDeletion.Mode.Trash;
+			await Process(toDelete, firstMode);
+
+			int declined = 0;
+			var confirmedLastCopies = new HashSet<DuplicateItemVM>(ReferenceEqualityComparer<DuplicateItemVM>.Instance);
+			if (fromDisk && lastCopies.Count > 0) {
+				if (await Confirm("Message.DeleteLastCopyConfirm", lastCopies)) {
+					confirmedLastCopies.UnionWith(lastCopies);
+					await Process(lastCopies.ToList(), firstMode, allowLastCopy: true);
+				}
+				else
+					declined += lastCopies.Count;
+			}
+			if (withoutTrash.Count > 0) {
+				if (await Confirm("Message.DeleteNoTrashConfirm", withoutTrash))
+					foreach (var part in withoutTrash.GroupBy(confirmedLastCopies.Contains).ToList())
+						await Process(part.ToList(), DiskDeletion.Mode.Permanently, allowLastCopy: part.Key);
+				else
+					declined += withoutTrash.Count;
+			}
+
+			if (missingOnDisk > 0)
+				Logger.Instance.Warn($"{missingOnDisk} of {toDelete.Count} selected files were not found on disk; their entries were removed from the results, but no data was deleted for them.");
 
 			if (freedBytes > 0)
 				TotalSizeRemovedInternal += freedBytes;
 
-			int failedCount = toDelete.Count - actuallyDeleted.Count;
+			int failedCount = toDelete.Count - actuallyDeleted.Count - declined;
 			if (failedCount > 0)
 				await MessageBoxService.Show(string.Format(App.Lang["Message.DeleteCompletedWithFailures"],
 					actuallyDeleted.Count, toDelete.Count, failedCount));

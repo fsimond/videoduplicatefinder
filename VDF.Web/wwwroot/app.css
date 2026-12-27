@@ -426,6 +426,9 @@ input.input-invalid:focus { box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.2); }
 .error-box strong { color: var(--accent-danger-text); display: block; margin-bottom: 0.4rem; }
 .error-box p { color: var(--text-secondary); font-family: 'SF Mono', 'Cascadia Code', monospace; font-size: 13px; word-break: break-all; margin-bottom: 0.75rem; }
 .error-box button { font-size: 12px; }
+.closable { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
+.closable span { overflow-wrap: anywhere; }
+.closable button { flex: none; padding: 0.15rem 0.45rem; font-size: 11px; }
 
 /* ===== Duplicate Groups ===== */
 .dup-group {

@@ -400,7 +400,7 @@ namespace VDF.GUI.Tests {
 		[Fact]
 		public void CachedPathStatus_ClassifiesLikeTheEngine() {
 			// missing + drive ready = tombstone; missing + drive gone = offline;
-			// existing = neither. Separate instances because readiness is cached per root.
+			// existing = neither. Separate instances because readiness is cached per folder.
 			var (tomb, off) = ResultsListBuilder.CreateCachedPathStatus(_ => false, _ => true);
 			var item = Item(Guid.NewGuid(), Path.GetFullPath("missing.mp4"));
 			Assert.True(tomb(item));
@@ -418,9 +418,9 @@ namespace VDF.GUI.Tests {
 		// Regression (Linux forum report): every rebuild ran File.Exists twice and a
 		// DriveInfo query once PER MISSING FILE on the UI thread — thousands of
 		// filesystem probes per list change on big scans. One existence probe per path,
-		// one readiness probe per volume root.
+		// one readiness probe per folder.
 		[Fact]
-		public void CachedPathStatus_ProbesOncePerPath_AndOncePerRoot() {
+		public void CachedPathStatus_ProbesOncePerPath_AndOncePerFolder() {
 			int existsCalls = 0, driveCalls = 0;
 			// driveReady false => tombstone is false and Build falls through to isOffline,
 			// so BOTH predicates run per item and must share the caches.
@@ -440,7 +440,11 @@ namespace VDF.GUI.Tests {
 			}
 
 			Assert.Equal(items.Length, existsCalls);
-			Assert.Equal(1, driveCalls); // all paths share one volume root
+			Assert.Equal(1, driveCalls); // all paths share one folder
+
+			// A drive can be mounted into any folder, so another one has to be asked for again.
+			_ = off(Item(Guid.NewGuid(), Path.GetFullPath(Path.Combine("usb", "m4.mp4"))));
+			Assert.Equal(2, driveCalls);
 		}
 
 		// #846: resolution sort came back from v4.0. Same metric as the quality

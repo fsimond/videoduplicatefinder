@@ -71,7 +71,7 @@ namespace VDF.GUI.ViewModels {
 				// missing file twice and query DriveInfo per file — Build runs on the UI
 				// thread on every list change, so a large result set with missing files
 				// turned every rebuild into thousands of filesystem probes.
-				(isTombstone, isOffline) = CreateCachedPathStatus(File.Exists, VDF.Core.ScanEngine.IsDriveReady);
+				(isTombstone, isOffline) = CreateCachedPathStatus(File.Exists, new DriveCheck().IsConnected);
 			}
 			else {
 				isTombstone = request.IsTombstone ?? (d => d.IsTombstone);
@@ -210,23 +210,23 @@ namespace VDF.GUI.ViewModels {
 
 		/// <summary>
 		/// Tombstone/offline classification with per-build caching: one existence probe
-		/// per path and one drive-readiness probe per volume root, shared by both
+		/// per path and one probe of the drive per folder, shared by both
 		/// predicates. Same classification as <see cref="VDF.Core.ScanEngine.PathIsTombstone"/>
 		/// / PathIsOffline, minus the redundant filesystem hits.
 		/// </summary>
 		internal static (Func<DuplicateItemVM, bool> IsTombstone, Func<DuplicateItemVM, bool> IsOffline) CreateCachedPathStatus(
 			Func<string, bool> fileExists, Func<string, bool> driveReady) {
 			var existsCache = new Dictionary<string, bool>(StringComparer.Ordinal);
-			var readyCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+			var readyCache = new Dictionary<string, bool>(StringComparer.Ordinal);
 			bool Exists(string path) {
 				if (!existsCache.TryGetValue(path, out bool v))
 					existsCache[path] = v = fileExists(path);
 				return v;
 			}
 			bool Ready(string path) {
-				string root = Path.GetPathRoot(path) ?? string.Empty;
-				if (!readyCache.TryGetValue(root, out bool v))
-					readyCache[root] = v = driveReady(path);
+				string folder = Path.GetDirectoryName(path) ?? string.Empty;
+				if (!readyCache.TryGetValue(folder, out bool v))
+					readyCache[folder] = v = driveReady(path);
 				return v;
 			}
 			return (

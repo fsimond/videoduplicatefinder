@@ -43,6 +43,8 @@ namespace VDF.Core.Utils {
 		static DatabaseWrapper DbWrapper = new();
 		internal static string? CustomDatabaseFolder;
 		static string? _resolvedDatabaseFolder;
+		/// <summary>The folder the entries in memory were read from or saved to.</summary>
+		static string? loadedFolder;
 
 		static string ResolveDatabaseFolder() => CoreUtils.ResolveDatabaseFolder(CustomDatabaseFolder);
 
@@ -53,10 +55,24 @@ namespace VDF.Core.Utils {
 		/// <summary>Resolved folder the database (and its sidecar files) live in.</summary>
 		internal static string GetDatabaseFolderPath() => DatabaseFolder;
 
+		/// <summary>True when the entries in memory are those of the database in <paramref name="customFolder"/>.</summary>
+		internal static bool IsLoaded(string? customFolder) =>
+			loadedFolder != null && IsSameFolder(loadedFolder, CoreUtils.ResolveDatabaseFolder(customFolder));
+
+		static bool IsSameFolder(string folder, string otherFolder) =>
+			Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)).Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(otherFolder)),
+				CoreUtils.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
 		static string CurrentDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, "ScannedFiles.db");
 		static string TempDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, "ScannedFiles_new.db");
 
 		internal static bool LoadDatabase() {
+			// Each folder has its own library: without a database in this one it starts empty, instead of
+			// receiving the entries of the folder that was used before.
+			if (loadedFolder != null && !IsSameFolder(loadedFolder, DatabaseFolder))
+				DbWrapper = new();
+			loadedFolder = DatabaseFolder;
+
 			FileInfo databaseFile = new(TempDatabasePath);
 			if (!databaseFile.Exists)
 				databaseFile = new(CurrentDatabasePath);
@@ -182,43 +198,36 @@ namespace VDF.Core.Utils {
 			DbWrapper.Version = 1;
 			SaveDatabase();
 		}
-		internal static void CleanupDatabase(bool preserveDeletedContentMemory = false) {
-			int oldCount = Database.Count;
+		/// <summary>
+		/// Removes the entries of deleted files and of files that could not be read. What stays: entries on a
+		/// drive that is not connected, because its files are most likely still there and scanning them again
+		/// takes hours, and with <paramref name="preserveDeletedContentMemory"/> also deleted files that can still
+		/// be compared, the memory that recognizes a re-download.
+		/// </summary>
+		/// <returns>How many entries were removed and how many stayed because their drive is not connected.</returns>
+		internal static (int Removed, int Offline) CleanupDatabase(bool preserveDeletedContentMemory = false) {
 			var st = Stopwatch.StartNew();
-
-			if (!preserveDeletedContentMemory) {
-				Database.RemoveWhere(a => !File.Exists(a.Path) || a.Flags.Any(EntryFlags.MetadataError | EntryFlags.ThumbnailError));
-			}
-			else {
-				// Remember-deleted-content mode: a missing file on a mounted drive whose entry
-				// still carries comparable data is a tombstone — the memory that recognizes
-				// re-downloads — and a missing file on an unmounted drive is merely offline.
-				// Neither is removed. What still goes: error-flagged entries (excluded from
-				// comparison anyway, so they hold no re-download memory) and entries gone from
-				// a mounted drive with no comparable data at all (can never match, never heal).
-				var driveReady = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-				Database.RemoveWhere(a => {
-					if (a.Flags.Any(EntryFlags.MetadataError | EntryFlags.ThumbnailError))
-						return true;
-					if (File.Exists(a.Path))
-						return false;
-					bool hasComparableData = a.AudioFingerprint != null;
-					if (!hasComparableData && a.grayBytes != null)
-						foreach (var v in a.grayBytes.Values)
-							if (v != null) { hasComparableData = true; break; }
-					if (hasComparableData)
-						return false;                                   // tombstone (or offline) — keep
-					string root = Path.GetPathRoot(a.Path) ?? string.Empty;
-					if (!driveReady.TryGetValue(root, out bool ready))
-						driveReady[root] = ready = ScanEngine.IsDriveReady(a.Path);
-					return ready;                                       // ghost on a mounted drive — remove
-				});
-			}
+			var drives = new DriveCheck();
+			int offline = 0;
+			int removed = Database.RemoveWhere(entry => {
+				if (entry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ThumbnailError))
+					return true;
+				switch (drives.Look(entry.Path)) {
+				case DriveCheck.State.Offline:
+					offline++;
+					return false;
+				case DriveCheck.State.Deleted:
+					return !preserveDeletedContentMemory || !entry.HasComparableData();
+				default:
+					return false;
+				}
+			});
 
 			st.Stop();
-			Logger.Instance.Info(
-				$"Database cleanup has finished in: {st.Elapsed}, {oldCount - Database.Count} entries have been removed");
+			Logger.Instance.Info($"Database cleanup has finished in: {st.Elapsed}, {removed} entries have been removed" +
+				(offline > 0 ? $", {offline} entries were kept because their drive is not connected" : string.Empty));
 			SaveDatabase();
+			return (removed, offline);
 		}
 		internal static void SaveDatabase() {
 			Logger.Instance.Info($"Save scanned files to disk ({Database.Count:N0} files).");
@@ -227,6 +236,7 @@ namespace VDF.Core.Utils {
 				SerializeDatabaseStreaming(stream, DbWrapper);
 			//Reason: https://github.com/0x90d/videoduplicatefinder/issues/247
 			File.Move(TempDatabasePath, CurrentDatabasePath, true);
+			loadedFolder = DatabaseFolder;
 
 			if (pendingFingerprintHealMarker) {
 				try {

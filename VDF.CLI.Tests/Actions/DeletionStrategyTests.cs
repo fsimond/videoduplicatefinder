@@ -35,7 +35,7 @@ public class DeletionStrategyTests {
 			BitRateKbs = bitRateKbs,
 			IsBestBitRateKbs = isBestBitRate,
 			IsBestFrameSize = isBestFrameSize,
-			Path = $"/test/{size}.mp4",
+			Path = $"/test/{Guid.NewGuid():N}.mp4",
 			Folder = "/test",
 			IsImage = false,
 			Flags = 0,
@@ -108,6 +108,20 @@ public class DeletionStrategyTests {
 		Assert.DoesNotContain(source, toDelete);
 		Assert.Contains(copy, toDelete);
 		Assert.Contains(clip, toDelete);
+	}
+
+	// The copy of a clip is in a group with the other copy, and in one with the film the clip is from.
+	[Fact]
+	public void SelectForDeletion_FileKeptInOneGroup_IsNotDeletedInAnother() {
+		var clip = MakeItem(Group1, size: 2000, durationSeconds: 9);
+		var copy = MakeItem(Group1, size: 1000, durationSeconds: 9);
+		var film = MakeItem(Group2, size: 9000, durationSeconds: 90);
+		var clipOfFilm = MakeItem(Group2, size: 2000, durationSeconds: 9);
+		clipOfFilm.Path = clip.Path;
+		clipOfFilm.Flags = DuplicateFlags.PartialClip;
+
+		foreach (var items in new[] { new[] { clip, copy, film, clipOfFilm }, [film, clipOfFilm, copy, clip] })
+			Assert.Equal([copy], DeletionStrategy.SelectForDeletion(items, Strategy.SmallestFile));
 	}
 
 	[Fact]

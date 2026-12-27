@@ -73,6 +73,12 @@ namespace VDF.CLI.Commands {
 				"https://github.com/BtbN/FFmpeg-Builds/releases; macOS: brew upgrade ffmpeg), or run without --native-ffmpeg.";
 		}
 
+		/// <summary>The error to print when the database folder does not exist, null when all is well.</summary>
+		internal static string? DatabaseFolderProblem(string? folder) =>
+			VDF.Core.Utils.CoreUtils.IsDatabaseFolderMissing(folder)
+				? $"Error: the database folder '{folder}' does not exist. Connect its drive, or create the folder first."
+				: null;
+
 		/// <summary>Runs StartSearch() only (enumerate files and build hashes).</summary>
 		/// <param name="compareFollows">True when <see cref="RunCompareAsync"/> runs right after: audio
 		/// fingerprints then wait for the compare, which needs them only for partial-clip candidates.</param>

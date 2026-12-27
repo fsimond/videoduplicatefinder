@@ -224,78 +224,6 @@ namespace VDF.Core.Utils {
 
 		static readonly System.Text.UTF8Encoding strictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-		/// <summary>
-		/// Possible flags for the SHFileOperation method.
-		/// </summary>
-		[Flags]
-		internal enum FileOperationFlags : ushort {
-			/// <summary>
-			/// Do not show a dialog during the process
-			/// </summary>
-			FOF_SILENT = 0x0004,
-			/// <summary>
-			/// Do not ask the user to confirm selection
-			/// </summary>
-			FOF_NOCONFIRMATION = 0x0010,
-			/// <summary>
-			/// Delete the file to the recycle bin.  (Required flag to send a file to the bin
-			/// </summary>
-			FOF_ALLOWUNDO = 0x0040,
-			/// <summary>
-			/// Do not show the names of the files or folders that are being recycled.
-			/// </summary>
-			FOF_SIMPLEPROGRESS = 0x0100,
-			/// <summary>
-			/// Surpress errors, if any occur during the process.
-			/// </summary>
-			FOF_NOERRORUI = 0x0400,
-			/// <summary>
-			/// Warn if files are too big to fit in the recycle bin and will need
-			/// to be deleted completely.
-			/// </summary>
-			FOF_WANTNUKEWARNING = 0x4000,
-		}
-
-		/// <summary>
-		/// File Operation Function Type for SHFileOperation
-		/// </summary>
-		internal enum FileOperationType : uint {
-			/// <summary>
-			/// Move the objects
-			/// </summary>
-			FO_MOVE = 0x0001,
-			/// <summary>
-			/// Copy the objects
-			/// </summary>
-			FO_COPY = 0x0002,
-			/// <summary>
-			/// Delete (or recycle) the objects
-			/// </summary>
-			FO_DELETE = 0x0003,
-			/// <summary>
-			/// Rename the object(s)
-			/// </summary>
-			FO_RENAME = 0x0004,
-		}
-
-		[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-		internal struct SHFILEOPSTRUCT {
-
-			public IntPtr hwnd;
-			[MarshalAs(UnmanagedType.U4)]
-			public FileOperationType wFunc;
-			public string pFrom;
-			public string pTo;
-			public FileOperationFlags fFlags;
-			[MarshalAs(UnmanagedType.Bool)]
-			public bool fAnyOperationsAborted;
-			public IntPtr hNameMappings;
-			public string lpszProgressTitle;
-		}
-
-		[DllImport("shell32.dll", CharSet = CharSet.Auto)]
-		internal static extern int SHFileOperation(ref SHFILEOPSTRUCT FileOp);
-
 		[DllImport("libc", EntryPoint = "realpath")]
 		static extern IntPtr RealPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolvedPath);
 
@@ -303,10 +231,8 @@ namespace VDF.Core.Utils {
 		static extern uint GetEffectiveUserId();
 
 		/// <summary>
-		/// Moves a file to the system trash/recycle bin on Linux and macOS.
-		/// Returns true if the file was successfully moved to trash, false if trash is unavailable
-		/// (caller should fall back to permanent deletion).
-		/// Not intended for Windows — use SHFileOperation there.
+		/// Moves a file to the system trash on Linux and macOS. Returns false when there is no trash for it;
+		/// the file is still there then. <see cref="Trash.Move"/> is the one for every system.
 		/// </summary>
 		internal static bool MoveToTrash(string filePath) {
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
@@ -341,12 +267,12 @@ namespace VDF.Core.Utils {
 				if (homeUsable && GetTopDir(ResolveSymlinks(homeTrash), drives) == topDir)
 					return TryMoveIntoTrash(realPath, homeTrash, filePath);
 
-				// Network files are not trashed; the delete confirmation tells the user so.
+				// Network files are not trashed; the user is asked instead.
 				// .NET counts fuseblk as network too, but those are local disks (NTFS through ntfs-3g).
 				var drive = new DriveInfo(topDir);
 				if ((drive.DriveType != DriveType.Network || drive.DriveFormat == "fuseblk") && MoveToTopDirTrash(realPath, topDir))
 					return true;
-				// A path that only looks like it is on the home partition is copied: false means permanent deletion.
+				// A path that only looks like it is on the home partition is copied.
 				return homeUsable && IsOnSameFileSystem(filePath, homeTrash) && TryMoveIntoTrash(realPath, homeTrash, filePath);
 			}
 			catch {
@@ -447,7 +373,7 @@ namespace VDF.Core.Utils {
 			}
 		}
 
-		static string ResolveSymlinks(string path) {
+		internal static string ResolveSymlinks(string path) {
 			IntPtr resolved = RealPath(path, IntPtr.Zero);
 			if (resolved == IntPtr.Zero)
 				throw new IOException($"Failed to resolve '{path}'");
@@ -480,8 +406,8 @@ namespace VDF.Core.Utils {
 
 		static bool MoveToTrashMacOS(string filePath) {
 			// ~/.Trash is the standard macOS trash for the home volume.
-			// For files on other volumes, macOS uses <volume>/.Trashes/<uid>/ — but that
-			// requires cross-volume copy+delete. Fall back to permanent deletion in that case.
+			// For files on other volumes, macOS uses <volume>/.Trashes/<uid>/, which is not
+			// supported here: the file stays and the user is asked.
 			string trashDir = Path.Combine(
 				Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
 

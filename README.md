@@ -225,6 +225,11 @@ Available `--action` strategies:
 
 > **Note:** Automatic deletion is not recommended. Always review results with `--dry-run` first.
 
+Before VDF deletes a file, it checks that another file of the group is still there, and that it is not
+the same file under a second path (a junction, or a network path next to a drive letter). If there is
+none, the file stays. `--delete` never deletes for good: files that the trash does not take, such as those
+on network drives, stay as well. Every file that stays is listed, and the exit code is then 1.
+
 ---
 
 # Web UI
@@ -287,6 +292,9 @@ The scan database (`ScannedFiles.db`) is stored next to the executable if that f
 - Windows: `%LOCALAPPDATA%\VDF\`
 - Linux: `~/.local/state/VDF/` (or `$XDG_STATE_HOME/VDF/`)
 - macOS: `~/Library/Application Support/VDF/`
+
+A custom database folder (`--db` on the command line) has to exist. If its drive is not connected, VDF
+stops with an error instead of starting a new database in the default folder.
 
 ---
 
@@ -360,7 +368,7 @@ docker compose pull && docker compose up -d
 |--------|---------|
 | `/root/.config/VDF` | Settings (`web-settings.json`) and login credentials — mount a named volume here so configuration persists across container updates |
 | `/root/.local/state/VDF` | Scan database (`ScannedFiles.db`) — mount a named volume here so hashed-file data persists across container updates |
-| Your media paths | Mount each media directory you want to scan. Read-only (`:ro`) is recommended. |
+| Your media paths | Mount each media directory you want to scan. Read-only (`:ro`) is recommended, unless you want to delete files in the Web UI. "Delete (trash)" then moves them to a `.Trash-0` folder at the top of that directory, which you empty yourself. |
 
 ### Notes
 

@@ -61,6 +61,10 @@ namespace VDF.CLI.Commands {
 					Console.Error.WriteLine(nativeProblem);
 					return 1;
 				}
+				if (ScanRunner.DatabaseFolderProblem(engine.Settings.CustomDatabaseFolder) is { } folderProblem) {
+					Console.Error.WriteLine(folderProblem);
+					return 1;
+				}
 
 				ScanRunner.WireProgress(engine);
 
@@ -77,7 +81,7 @@ namespace VDF.CLI.Commands {
 					bool doPermanent = parseResult.GetValue(deletePermanentOpt);
 					bool doDelete = parseResult.GetValue(deleteOpt) || doPermanent;
 					bool dryRun = !doDelete || parseResult.GetValue(dryRunOpt);
-					failed = await MarkCommand.ExecuteDeletion(marked, dryRun, doPermanent);
+					failed = await MarkCommand.ExecuteDeletion(duplicates, marked, dryRun, doPermanent);
 				}
 
 				string output = ResultFormatter.Format(duplicates, format);

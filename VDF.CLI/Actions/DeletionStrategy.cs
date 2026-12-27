@@ -75,7 +75,9 @@ namespace VDF.CLI.Actions {
 		/// For each duplicate group, returns the files to DELETE (i.e., all but the keeper).
 		/// When HundredPercentOnly is used, groups where not all members are 100% similar are skipped entirely.
 		/// </summary>
-		public static IReadOnlyList<DuplicateItem> SelectForDeletion(IEnumerable<DuplicateItem> duplicates, Strategy strategy) {
+		/// <param name="exists">Whether a file is on disk; tests replace it.</param>
+		public static IReadOnlyList<DuplicateItem> SelectForDeletion(IEnumerable<DuplicateItem> duplicates, Strategy strategy,
+			Func<string, bool>? exists = null) {
 			var toDelete = new List<DuplicateItem>();
 
 			var groups = duplicates.GroupBy(d => d.GroupId);
@@ -91,10 +93,10 @@ namespace VDF.CLI.Actions {
 						continue;
 				}
 
-				var candidates = QualityRanker.KeeperCandidates(items, item => item);
-				DuplicateItem keeper = PickKeeper(candidates, strategy);
-				if (!ReferenceEquals(candidates, items))
-					keptPaths.Add(keeper.Path);
+				var keeper = QualityRanker.PickAvailable(items, item => item, candidates => PickKeeper(candidates, strategy), exists);
+				if (keeper == null)
+					continue;
+				keptPaths.Add(keeper.Path);
 				toDelete.AddRange(items.Where(i => i != keeper));
 			}
 
