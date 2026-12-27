@@ -106,6 +106,8 @@ public sealed class NativeMediaInfoParityTests : IDisposable {
 			string name = Path.GetFileName(file);
 
 			Assert.Equal(probe.Duration, native!.Duration);
+			Assert.NotNull(probe.ExactDuration);
+			Assert.Equal(probe.ExactDuration, native.ExactDuration);
 			Assert.Equal(probe.Streams.Length, native.Streams.Length);
 			for (int i = 0; i < probe.Streams.Length; i++) {
 				var p = probe.Streams[i];

@@ -187,7 +187,8 @@ namespace VDF.Core {
 					}
 					entry.mediaInfo = info;
 					var stream = info.Streams?.FirstOrDefault(s => s.Width > 0 && s.Height > 0);
-					sb.AppendLine($"{labels[i]}: duration {info.Duration.ToString(@"hh\:mm\:ss\.f", inv)} ({FormatSeconds(info.Duration.TotalSeconds)}){(stream != null ? $", {stream.Width}x{stream.Height}, {stream.CodecName}" : "")}");
+					TimeSpan duration = info.ExactDuration ?? info.Duration;
+					sb.AppendLine($"{labels[i]}: duration {duration.ToString(@"hh\:mm\:ss\.f", inv)} ({FormatSeconds(duration.TotalSeconds)}){(stream != null ? $", {stream.Width}x{stream.Height}, {stream.CodecName}" : "")}");
 
 					if (!FfmpegEngine.GetGrayBytesFromVideo(entry, positions, Settings.MaxSamplingDurationSeconds, Settings.ExtendedFFToolsLogging)) {
 						if (entry.Flags.Has(EntryFlags.TooDark)) {
@@ -200,8 +201,8 @@ namespace VDF.Core {
 						}
 					}
 					else {
-						var sampledAt = positions.Select(p => FormatSeconds(entry.GetGrayBytesIndex(p, Settings.MaxSamplingDurationSeconds)));
-						sb.AppendLine($"{labels[i]}: sampled at {string.Join(", ", sampledAt)}");
+						string SampledAt(FileEntry e) => string.Join(", ", positions.Select(p => FormatSeconds(e.GetGrayBytesIndex(p, Settings.MaxSamplingDurationSeconds))));
+						sb.AppendLine($"{labels[i]}: sampled at {SampledAt(entry)}{(entry.ForNextFullSecond(Settings.MaxSamplingDurationSeconds) is { } next ? $"; ends just before {FormatSeconds(next.mediaInfo!.Duration.TotalSeconds)}, so also at {SampledAt(next)}" : "")}");
 					}
 				}
 			}
@@ -218,33 +219,25 @@ namespace VDF.Core {
 					entry.compareGray = new[] { imageGray };
 				}
 				else {
-					var gray = new byte[]?[positions.Count];
-					bool complete = entry.mediaInfo != null;
-					for (int j = 0; complete && j < positions.Count; j++) {
-						double idx = entry.GetGrayBytesIndex(positions[j], Settings.MaxSamplingDurationSeconds);
-						if (!entry.grayBytes.TryGetValue(idx, out byte[]? data) || data == null)
-							complete = false;
-						else
-							gray[j] = data;
-					}
-					if (!complete) {
+					if (entry.mediaInfo == null || !TryBuildVideoSnapshot(entry, positions, Settings.UsePHashing)) {
 						snapshotsOk = false;
 						continue;
 					}
-					entry.compareGray = gray;
-					if (Settings.UsePHashing)
-						entry.comparePHashes = ComputePHashesFromGray(gray);
+					entry.compareNextSecond = entry.ForNextFullSecond(Settings.MaxSamplingDurationSeconds) is { } next &&
+						TryBuildVideoSnapshot(next, positions, Settings.UsePHashing) ? next : null;
 				}
 			}
 			if (!snapshotsOk) {
 				AppendVerdict(sb, false, failures, hints, scanInclusionIssues, null);
 				a.compareGray = b.compareGray = null;
 				a.comparePHashes = b.comparePHashes = null;
+				a.compareNextSecond = b.compareNextSecond = null;
 				return sb.ToString();
 			}
 
 			// ── Duration gate (videos only) ─────────────────────────────────
 			bool durationPassed = true;
+			bool acrossFullSecond = TryAlignAcrossFullSecond(a, b, out _, out FileEntry longerFile);
 			if (!a.IsImage) {
 				sb.AppendLine("--- Duration check ---");
 				double durationA = a.mediaInfo!.Duration.TotalSeconds;
@@ -252,6 +245,14 @@ namespace VDF.Core {
 				double allowedSeconds = Math.Min(Settings.GetDurationToleranceSeconds(durationA), Settings.GetDurationToleranceSeconds(durationB));
 				double diffSeconds = Math.Abs(durationA - durationB);
 				durationPassed = diffSeconds <= allowedSeconds;
+				if (!durationPassed && acrossFullSecond && LengthsMatchAcrossFullSecond(a.mediaInfo!, b.mediaInfo!, Settings)) {
+					// Lengths count in whole seconds, except between videos on both sides of one.
+					durationPassed = true;
+					durationA = (a.mediaInfo!.ExactDuration ?? a.mediaInfo.Duration).TotalSeconds;
+					durationB = (b.mediaInfo!.ExactDuration ?? b.mediaInfo.Duration).TotalSeconds;
+					allowedSeconds = Math.Min(Settings.GetDurationToleranceSeconds(durationA), Settings.GetDurationToleranceSeconds(durationB));
+					diffSeconds = Math.Abs(durationA - durationB);
+				}
 				sb.AppendLine($"Difference: {FormatSeconds(diffSeconds)}, allowed: {FormatSeconds(allowedSeconds)} (duration tolerance: {Settings.PercentDurationDifference.ToString("0.#", inv)}%{(Settings.DurationDifferenceMinSeconds > 0 ? $", min {FormatSeconds(Settings.DurationDifferenceMinSeconds)}" : "")}{(Settings.DurationDifferenceMaxSeconds > 0 ? $", max {FormatSeconds(Settings.DurationDifferenceMaxSeconds)}" : "")})");
 				if (durationPassed)
 					sb.AppendLine("PASS — durations are close enough, the pair is compared.");
@@ -352,6 +353,18 @@ namespace VDF.Core {
 				}
 			}
 
+			// Copies on both sides of a full second, same as AddPairsAcrossFullSecond
+			if (acrossFullSecond) {
+				bool aligned = CheckAcrossFullSecond(a, b, out float alignedDifference, out DuplicateFlags alignedFlags);
+				sb.AppendLine($"The files end on both sides of a full second. With both sampled for {FormatSeconds(longerFile.mediaInfo!.Duration.TotalSeconds)}: {(aligned ? FormatSimilarity(1f - alignedDifference) : "below the minimum similarity too")}");
+				if (aligned && !isDuplicate) {
+					isDuplicate = true;
+					flipped = alignedFlags.HasFlag(DuplicateFlags.Flipped);
+					difference = alignedDifference;
+					similarity = 1f - difference;
+				}
+			}
+
 			if (isDuplicate) {
 				sb.AppendLine($"PASS — the files are considered visually similar{(flipped ? " (as a horizontally flipped match)" : "")}.");
 			}
@@ -402,6 +415,7 @@ namespace VDF.Core {
 
 			a.compareGray = b.compareGray = null;
 			a.comparePHashes = b.comparePHashes = null;
+			a.compareNextSecond = b.compareNextSecond = null;
 			return sb.ToString();
 		}
 

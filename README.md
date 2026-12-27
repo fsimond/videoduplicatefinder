@@ -194,6 +194,9 @@ vdf-cli scan-and-compare \
 Run a full scan after upgrading from an older video sample cache or changing decode modes.
 Fixes to native timestamps also refresh cached video samples once, so samples taken before
 and after a fix use separate cache versions.
+A full scan also reads the exact length of videos that were scanned before it was stored, and adds
+samples to those that end just before a full second: copies of 10.98 s and 11.02 s are then compared
+at the same moments. Samples already in the cache are kept.
 Eligible videos that are available are resampled automatically. Compare-only runs and offline videos use
 cached samples, and videos are compared only within the same sampling mode. Caches from
 before the mode was recorded are treated as a separate group of samples.

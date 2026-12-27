@@ -1106,6 +1106,11 @@ namespace VDF.Core {
 						if (entry.OsHash == null && IsInIncludeScope(entry))
 							entry.OsHash = OsHashUtils.TryCompute(entry.Path);
 
+						// Videos probed before exact lengths were kept are probed once more. Like the
+						// fingerprint above, that alone is no reason to read files outside the include list.
+						bool lacksExactLength = !entry.IsImage && entry.mediaInfo is { ExactDuration: null } &&
+							(resampleVideo || IsInIncludeScope(entry));
+
 						if (Settings.IncludeMissingFiles && entry.grayBytes?.Count > 0 &&
 							(!resampleVideo || !File.Exists(entry.Path))) {
 							bool hasAllInformation = entry.IsImage && HasUsableCachedGray(entry, 0);
@@ -1130,6 +1135,11 @@ namespace VDF.Core {
 										hasAllInformation = !aiEmbeddingPipeline.WantsEmbedding(entry, GetGrayBytesIndex(entry, positionList[i]));
 								}
 							}
+							// The same goes for the exact length and the samples that depend on it.
+							if (hasAllInformation && !entry.IsImage &&
+								(lacksExactLength || FfmpegEngine.NeedsNextSecondSamples(entry, positionList, Settings.MaxSamplingDurationSeconds)) &&
+								File.Exists(entry.Path))
+								hasAllInformation = false;
 							if (hasAllInformation) {
 								// Thumbnails are cached but audio fingerprint might still be needed
 								if (!deferAudioFingerprints && NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling)) {
@@ -1164,19 +1174,28 @@ namespace VDF.Core {
 						if (resampleVideo)
 							entry.ResetVideoSamples(samplingMode);
 
+						// This is for people upgrading from an older VDF version
+						// Or if you create a new database, start and immediately stop the scan and then try to scan again
+						entry.grayBytes ??= new Dictionary<double, byte[]?>();
+						entry.PHashes ??= new Dictionary<double, ulong?>();
+
+						// Before the samplers consult their "already sampled" gates: discard
+						// legacy-sized cached frames so those positions get re-extracted (#881).
+						HealLegacyGrayBytes(entry);
+
 						// Native binding: the probe opens the decoder the sampling below needs anyway
 						// and reads the media info from it, instead of an ffprobe process that opens
 						// and analyses the file a second time. Ownership passes to the sampler.
 						// Isolated native decoding: a decode worker probes and samples in one go.
 						FFTools.FFmpegNative.VideoStreamDecoder? probeDecoder = null;
 						FFTools.DecodeWorker.WorkerSampleResult? prefetchedSamples = null;
-						if (entry.mediaInfo == null && !entry.IsImage) {
+						if (!entry.IsImage && (entry.mediaInfo == null || lacksExactLength)) {
 							ReportProgress(entry.Path, T("Scan.Stage.Probing"));
 							MediaInfo? info = null;
 							if (FfmpegEngine.DecodeWorkers != null) {
 								prefetchedSamples = FfmpegEngine.ProbeAndSampleInWorker(entry, positionList, Settings.MaxSamplingDurationSeconds,
 									aiEmbeddingPipeline, Settings.ExtendedFFToolsLogging, out bool workerCrashed);
-								if (workerCrashed) {
+								if (workerCrashed && entry.mediaInfo == null) {
 									// Like a crash-journal quarantine (#861): skipped from now on unless
 									// "Always retry failed sampling".
 									Logger.Instance.Warn($"'{entry.Path}' crashed the native decoder; the file is excluded from this and future scans (unless 'Always retry failed sampling' is enabled).");
@@ -1198,6 +1217,9 @@ namespace VDF.Core {
 								}
 							}
 							info ??= FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
+							// A video that was probed before stays usable when probing it again fails or
+							// crashes a worker.
+							info ??= entry.mediaInfo;
 							if (info == null) {
 								entry.invalid = true;
 								entry.Flags.Set(EntryFlags.MetadataError);
@@ -1207,14 +1229,6 @@ namespace VDF.Core {
 
 							entry.mediaInfo = info;
 						}
-						// This is for people upgrading from an older VDF version
-						// Or if you create a new database, start and immediately stop the scan and then try to scan again
-						entry.grayBytes ??= new Dictionary<double, byte[]?>();
-						entry.PHashes ??= new Dictionary<double, ulong?>();
-
-						// Before the samplers consult their "already sampled" gates: discard
-						// legacy-sized cached frames so those positions get re-extracted (#881).
-						HealLegacyGrayBytes(entry);
 
 						// Crash breadcrumbs (#861) only around work that actually decodes: each
 						// Begin/End is a file write, and a warm rescan used to pay two per cached
@@ -1396,8 +1410,9 @@ namespace VDF.Core {
 		return true;
 	}
 
-	// Mirrored compare snapshots for the group-membership checks, built once per entry and
-		// compare run (see IsDuplicateForGrouping), and released when the compare ends.
+	// Mirrored compare snapshots for the group-membership checks and the comparison across full
+		// seconds, built once per entry and compare run (see GetGroupingFlip), and released when
+		// the compare ends.
 		readonly ConcurrentDictionary<FileEntry, (byte[]?[] Gray, ulong[]? PHashes)> groupingFlips =
 			new(ReferenceEqualityComparer.Instance);
 
@@ -1413,11 +1428,176 @@ namespace VDF.Core {
 				return true;
 			if (!Settings.CompareHorizontallyFlipped || a.compareGray == null)
 				return false;
-			var flipped = groupingFlips.GetOrAdd(a, e => {
-				byte[]?[] gray = CreateFlippedGrayBytes(e);
-				return (gray, Settings.UsePHashing || Settings.CombineGrayscaleAndPHash ? ComputePHashesFromGray(gray) : null);
-			});
+			var flipped = GetGroupingFlip(a);
 			return CheckIfDuplicate(a, flipped.Gray, flipped.PHashes, b, out _);
+		}
+
+		(byte[]?[] Gray, ulong[]? PHashes) GetGroupingFlip(FileEntry entry) => groupingFlips.GetOrAdd(entry, e => {
+			byte[]?[] gray = CreateFlippedGrayBytes(e);
+			return (gray, Settings.UsePHashing || Settings.CombineGrayscaleAndPHash ? ComputePHashesFromGray(gray) : null);
+		});
+
+		/// <summary>
+		/// Whether two videos count as consecutive whole seconds and the shorter one was sampled for
+		/// the length of the longer one too (<see cref="FileEntry.ForNextFullSecond"/>).
+		/// <paramref name="shorter"/> then holds those samples, which show the same moments as the
+		/// regular ones of <paramref name="longer"/>.
+		/// </summary>
+		internal static bool TryAlignAcrossFullSecond(FileEntry a, FileEntry b, out FileEntry shorter, out FileEntry longer) {
+			if (a.compareNextSecond is { } nextA && nextA.mediaInfo!.Duration == b.mediaInfo!.Duration) {
+				(shorter, longer) = (nextA, b);
+				return true;
+			}
+			if (b.compareNextSecond is { } nextB && nextB.mediaInfo!.Duration == a.mediaInfo!.Duration) {
+				(shorter, longer) = (nextB, a);
+				return true;
+			}
+			(shorter, longer) = (a, b);
+			return false;
+		}
+
+		/// <summary>
+		/// The verdict on two videos on both sides of a full second, compared at the same moments
+		/// (<see cref="TryAlignAcrossFullSecond"/>); false for any other pair. The classic checks
+		/// only: embeddings exist for the regular samples alone.
+		/// </summary>
+		internal bool CheckAcrossFullSecond(FileEntry a, FileEntry b, out float difference, out DuplicateFlags flags) {
+			difference = 1f;
+			flags = DuplicateFlags.None;
+			if (!TryAlignAcrossFullSecond(a, b, out FileEntry shorter, out FileEntry longer))
+				return false;
+			bool isDuplicate = CheckIfDuplicateClassic(shorter, null, null, longer, out difference, out flags);
+			if (Settings.CompareHorizontallyFlipped) {
+				var flipped = GetGroupingFlip(shorter);
+				if (CheckIfDuplicateClassic(shorter, flipped.Gray, flipped.PHashes, longer, out float flippedDifference, out DuplicateFlags algorithms) &&
+					(!isDuplicate || flippedDifference < difference)) {
+					isDuplicate = true;
+					difference = flippedDifference;
+					flags = DuplicateFlags.Flipped | algorithms;
+				}
+			}
+			return isDuplicate;
+		}
+
+		/// <summary>
+		/// The length check for two videos on both sides of a full second. The regular comparison
+		/// measures in whole seconds, where 3.98 s and 4.02 s are a third apart and past the default
+		/// tolerance; here the exact difference counts as well.
+		/// </summary>
+		internal static bool LengthsMatchAcrossFullSecond(MediaInfo a, MediaInfo b, Settings settings) {
+			bool Match(TimeSpan lengthA, TimeSpan lengthB) =>
+				Math.Abs(lengthA.TotalSeconds - lengthB.TotalSeconds) <=
+				Math.Min(settings.GetDurationToleranceSeconds(lengthA.TotalSeconds), settings.GetDurationToleranceSeconds(lengthB.TotalSeconds));
+			return Match(a.Duration, b.Duration) || Match(a.ExactDuration ?? a.Duration, b.ExactDuration ?? b.Duration);
+		}
+
+		/// <summary>
+		/// Second pass of <see cref="ScanForDuplicates"/>: compares every video that ends just before
+		/// a full second with those that count as that length, at the same moments
+		/// (<see cref="CheckAcrossFullSecond"/>). It runs when the groups of the regular comparison
+		/// are final and only adds to them: a match joins the groups of both videos when at least
+		/// half of the pairs between them match. Mixed into the regular comparison, these matches
+		/// would pull a video out of one group into another and could leave its old partner alone.
+		/// For a video that is in no group yet, only the pairs sampled at the same moments count:
+		/// the others can differ even between copies, and would keep it out of the results.
+		/// </summary>
+		void AddPairsAcrossFullSecond(List<FileEntry> videos) {
+			List<FileEntry> candidates = videos.Where(e => e.compareNextSecond != null).ToList();
+			if (candidates.Count == 0)
+				return;
+			ILookup<TimeSpan, FileEntry> videosByLength = videos.ToLookup(e => e.mediaInfo!.Duration);
+			Dictionary<string, DuplicateItem> items = Duplicates.ToDictionary(d => d.Path);
+			var groups = new Dictionary<FileEntry, List<FileEntry>>(ReferenceEqualityComparer.Instance);
+			foreach (var group in videos.Where(e => items.ContainsKey(e.Path)).GroupBy(e => items[e.Path].GroupId)) {
+				List<FileEntry> members = group.ToList();
+				foreach (FileEntry member in members)
+					groups[member] = members;
+			}
+
+			InitProgress(candidates.Count, T("Scan.Stage.ComparingDuplicates"));
+			var matches = new ConcurrentBag<(FileEntry Shorter, FileEntry Longer, float Difference, DuplicateFlags Flags)>();
+			try {
+				Parallel.ForEach(candidates, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = MatchingParallelDegree }, shorter => {
+					if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
+						return; // canceled while paused — the parallel loop's token ends the iteration
+					groups.TryGetValue(shorter, out List<FileEntry>? group);
+					// The best match in each group will do. Thousands of similar clips, as cameras
+					// record them, would otherwise add up to millions of matches.
+					var best = new Dictionary<object, (FileEntry Shorter, FileEntry Longer, float Difference, DuplicateFlags Flags)>(ReferenceEqualityComparer.Instance);
+					foreach (FileEntry longer in videosByLength[shorter.compareNextSecond!.mediaInfo!.Duration]) {
+						List<FileEntry>? otherGroup = groups.GetValueOrDefault(longer);
+						if ((group == null || group != otherGroup) &&
+							shorter.SamplingMode == longer.SamplingMode &&
+							LengthsMatchAcrossFullSecond(shorter.mediaInfo!, longer.mediaInfo!, Settings) &&
+							PassesFolderMatchGate(shorter, longer) &&
+							CheckAcrossFullSecond(shorter, longer, out float difference, out DuplicateFlags flags) &&
+							(!best.TryGetValue(otherGroup ?? (object)longer, out var match) || difference < match.Difference))
+							best[otherGroup ?? (object)longer] = (shorter, longer, difference, flags);
+					}
+					foreach (var match in best.Values)
+						matches.Add(match);
+					IncrementProgress(shorter.Path);
+				});
+			}
+			catch (OperationCanceledException) {
+				return; // the caller sees the canceled token and aborts
+			}
+
+			// Best matches first; the paths settle ties, so that the same files give the same groups.
+			int countBefore = Duplicates.Count, groupsJoined = 0;
+			var rejected = new HashSet<(List<FileEntry>, List<FileEntry>)>();
+			foreach (var (shorter, longer, difference, flags) in matches
+				.OrderBy(m => m.Difference)
+				.ThenBy(m => m.Shorter.Path, StringComparer.Ordinal)
+				.ThenBy(m => m.Longer.Path, StringComparer.Ordinal)) {
+				List<FileEntry> group = groups.GetValueOrDefault(shorter) ?? [shorter];
+				List<FileEntry> otherGroup = groups.GetValueOrDefault(longer) ?? [longer];
+				if (group == otherGroup || rejected.Contains((group, otherGroup)))
+					continue;
+				if (!BelongTogether(group, otherGroup)) {
+					rejected.Add((group, otherGroup));
+					continue;
+				}
+
+				if (group.Count > 1 && otherGroup.Count > 1)
+					groupsJoined++;
+				bool shorterIsNew = !items.ContainsKey(shorter.Path), longerIsNew = !items.ContainsKey(longer.Path);
+				Guid groupId = !shorterIsNew ? items[shorter.Path].GroupId : !longerIsNew ? items[longer.Path].GroupId : Guid.NewGuid();
+				if (shorterIsNew)
+					Add(shorter, longerIsNew ? DuplicateFlags.None : flags);
+				if (longerIsNew)
+					Add(longer, flags);
+				group.AddRange(otherGroup);
+				foreach (FileEntry member in group) {
+					items[member.Path].GroupId = groupId;
+					groups[member] = group;
+				}
+
+				void Add(FileEntry entry, DuplicateFlags itemFlags) {
+					var item = new DuplicateItem(entry, difference, groupId, itemFlags);
+					items.Add(entry.Path, item);
+					Duplicates.Add(item);
+				}
+			}
+
+			if (matches.Count > 0)
+				Logger.Instance.Info($"Videos on both sides of a full second: added {Duplicates.Count - countBefore} file(s) to the results, joined {groupsJoined} pair(s) of groups");
+
+			// Of groups with hundreds of files, some are enough to tell.
+			bool BelongTogether(List<FileEntry> group, List<FileEntry> otherGroup) {
+				bool addsOneVideo = group.Count == 1 || otherGroup.Count == 1;
+				int pairs = 0, matching = 0;
+				foreach (FileEntry a in group.Take(50)) {
+					foreach (FileEntry b in otherGroup.Take(50)) {
+						if (CheckAcrossFullSecond(a, b, out _, out _) || IsDuplicateForGrouping(a, b))
+							matching++;
+						else if (addsOneVideo && GetGrayBytesIndex(a, 1f) != GetGrayBytesIndex(b, 1f) && !TryAlignAcrossFullSecond(a, b, out _, out _))
+							continue;
+						pairs++;
+					}
+				}
+				return matching * 2 >= pairs;
+			}
 		}
 
 	static byte[]?[] CreateFlippedGrayBytes(FileEntry entry) {
@@ -1546,12 +1726,24 @@ namespace VDF.Core {
 				return true;
 			}
 
-			var gray = new byte[]?[positionList.Count];
-			var positionKeys = Settings.UseAiMatching ? new double[positionList.Count] : null;
-			for (int j = 0; j < positionList.Count; j++) {
-				double idx = GetGrayBytesIndex(entry, positionList[j]);
-				if (positionKeys != null)
-					positionKeys[j] = idx;
+			if (!TryBuildVideoSnapshot(entry, positionList, usePHashing))
+				return false;
+			entry.compareNextSecond = entry.ForNextFullSecond(Settings.MaxSamplingDurationSeconds) is { } next &&
+				TryBuildVideoSnapshot(next, positionList, usePHashing) ? next : null;
+			// AI snapshot last, after every validation that can still drop the entry —
+			// a dropped entry must leave no dangling snapshot behind (the end-of-phase
+			// cleanup only visits the validated ScanList). Missing embeddings never drop
+			// an entry — the classic modes still work and the AI pass abstains for null slots.
+			if (Settings.UseAiMatching)
+				BuildAiCompareSnapshot(entry, positionList.Select(p => GetGrayBytesIndex(entry, p)).ToArray(), entry.compareGray!);
+			return true;
+		}
+
+		/// <summary>The gray frames and pHashes of <see cref="TryBuildCompareSnapshot"/> for a video.</summary>
+		bool TryBuildVideoSnapshot(FileEntry entry, List<float> positions, bool usePHashing) {
+			var gray = new byte[]?[positions.Count];
+			for (int j = 0; j < positions.Count; j++) {
+				double idx = GetGrayBytesIndex(entry, positions[j]);
 				if (!entry.grayBytes.TryGetValue(idx, out byte[]? data) || data == null)
 					return false;
 				// Legacy 16x16 data from a migrated database: comparing it against a modern
@@ -1564,9 +1756,9 @@ namespace VDF.Core {
 			}
 
 			if (usePHashing) {
-				var phashes = new ulong[positionList.Count];
-				for (int j = 0; j < positionList.Count; j++) {
-					double idx = GetGrayBytesIndex(entry, positionList[j]);
+				var phashes = new ulong[positions.Count];
+				for (int j = 0; j < positions.Count; j++) {
+					double idx = GetGrayBytesIndex(entry, positions[j]);
 					if (entry.PHashes.TryGetValue(idx, out ulong? cached) && cached.HasValue) {
 						phashes[j] = cached.Value;
 						continue;
@@ -1576,12 +1768,6 @@ namespace VDF.Core {
 				}
 				entry.comparePHashes = phashes;
 			}
-			// AI snapshot last, after every validation that can still drop the entry —
-			// a dropped entry must leave no dangling snapshot behind (the end-of-phase
-			// cleanup only visits the validated ScanList). Missing embeddings never drop
-			// an entry — the classic modes still work and the AI pass abstains for null slots.
-			if (positionKeys != null)
-				BuildAiCompareSnapshot(entry, positionKeys, gray);
 			entry.compareGray = gray;
 			return true;
 		}
@@ -2145,6 +2331,7 @@ namespace VDF.Core {
 				Logger.Instance.Warn($"pHash comparison: {missingPHashFiles.Count} file(s) had missing pHash data and were skipped in pHash comparisons. Delete the database (or rescan with 'Always retry failed sampling') to recompute.");
 			Duplicates = new HashSet<DuplicateItem>(duplicateDict.Values);
 			SplitDaisyChainGroups();
+			AddPairsAcrossFullSecond(videoEntries);
 			groupingFlips.Clear();
 
 			// #842 combined mode: report what each algorithm contributed. The counts are
@@ -2168,6 +2355,7 @@ namespace VDF.Core {
 				entry.comparePHashes = null;
 				entry.compareEmbeddings = null;
 				entry.compareEmbeddingValid = null;
+				entry.compareNextSecond = null;
 			}
 			matchingRequiredSampleMatches = null;
 		}

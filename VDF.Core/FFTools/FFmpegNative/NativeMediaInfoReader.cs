@@ -30,12 +30,13 @@ namespace VDF.Core.FFTools.FFmpegNative {
 	internal static unsafe class NativeMediaInfoReader {
 		internal static MediaInfo Read(AVFormatContext* format) {
 			var info = new MediaInfo {
-				Streams = new MediaInfo.StreamInfo[format->nb_streams]
+				Streams = new MediaInfo.StreamInfo[format->nb_streams],
+				ExactDuration = TimeSpan.Zero, // probed; stays zero when the container states no length
 			};
-			// ffprobe prints the format duration only when it is known; the JSON reader then
-			// trims it to whole seconds. Same here, so sample positions match the ffprobe path.
+			// ffprobe prints the format duration only when it is known. Both readers set it the
+			// same way, so sample positions match the ffprobe path.
 			if (format->duration != ffmpeg.AV_NOPTS_VALUE && format->duration >= 0)
-				info.Duration = TimeSpan.FromSeconds(format->duration / (double)ffmpeg.AV_TIME_BASE).TrimMiliseconds();
+				info.SetDuration(format->duration / (double)ffmpeg.AV_TIME_BASE);
 
 			bool foundBitRate = false;
 			for (int i = 0; i < format->nb_streams; i++) {
