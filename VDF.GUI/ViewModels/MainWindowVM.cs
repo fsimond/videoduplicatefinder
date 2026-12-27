@@ -1926,10 +1926,7 @@ Non-Windows setup:
 		List<LargeThumbnailDuplicateItem> CreateComparerItems(IEnumerable<DuplicateItemVM> groupMembers) {
 			var list = groupMembers.Select(d => new LargeThumbnailDuplicateItem(d)).ToList();
 			if (list.Count >= 2) {
-				var keeper = VDF.Core.Utils.QualityRanker.PickKeeper(
-					list.Select(l => l.Item).ToList(),
-					ActiveQualityCriteria,
-					d => d.ItemInfo.IsImage);
+				DuplicateItemVM keeper = PickBest(list.Select(l => l.Item).ToList(), ActiveQualityCriteria).Best;
 				foreach (var entry in list)
 					entry.IsGroupBest = ReferenceEquals(entry.Item, keeper);
 			}

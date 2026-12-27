@@ -332,6 +332,11 @@
                                     <TextBlock FontSize="10.5" FontWeight="Bold"
                                                Text="{Binding Source={x:Static app:App.Lang}, Path=[Results.Row.Best]}" />
                                 </Border>
+                                <Border Classes="checkedtag" IsVisible="{Binding SelectedItemA.Item.ItemInfo.IsIncomplete, FallbackValue=False}"
+                                        ToolTip.Tip="{Binding Source={x:Static app:App.Lang}, Path=[DupList.IncompleteTooltip]}">
+                                    <TextBlock FontSize="10.5" FontWeight="SemiBold"
+                                               Text="{Binding Source={x:Static app:App.Lang}, Path=[DupList.Incomplete]}" />
+                                </Border>
                                 <Border Classes="checkedtag" IsVisible="{Binding SelectedItemA.Item.Checked, FallbackValue=False}">
                                     <TextBlock FontSize="10.5" FontWeight="SemiBold"
                                                Text="{Binding Source={x:Static app:App.Lang}, Path=[Comparer.CheckedTag]}" />
@@ -447,6 +452,11 @@
                                 <Border Classes="bestbadge" IsVisible="{Binding IsRightBest}">
                                     <TextBlock FontSize="10.5" FontWeight="Bold"
                                                Text="{Binding Source={x:Static app:App.Lang}, Path=[Results.Row.Best]}" />
+                                </Border>
+                                <Border Classes="checkedtag" IsVisible="{Binding SelectedItemB.Item.ItemInfo.IsIncomplete, FallbackValue=False}"
+                                        ToolTip.Tip="{Binding Source={x:Static app:App.Lang}, Path=[DupList.IncompleteTooltip]}">
+                                    <TextBlock FontSize="10.5" FontWeight="SemiBold"
+                                               Text="{Binding Source={x:Static app:App.Lang}, Path=[DupList.Incomplete]}" />
                                 </Border>
                                 <Border Classes="checkedtag" IsVisible="{Binding SelectedItemB.Item.Checked, FallbackValue=False}">
                                     <TextBlock FontSize="10.5" FontWeight="SemiBold"

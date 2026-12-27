@@ -32,8 +32,8 @@ namespace VDF.GUI.HeadlessTests;
 /// </summary>
 public class ComparerFrameControlsTests {
 
-	sealed class VideoWithFrames(string name, Guid group) : LargeThumbnailDuplicateItem(new DuplicateItemVM(new DuplicateItem {
-		Path = $@"Z:\does\not\exist\{name}", GroupId = group, Similarity = 98.4f, IsImage = false,
+	sealed class VideoWithFrames(string name, Guid group, VDF.Core.DuplicateFlags flags = default) : LargeThumbnailDuplicateItem(new DuplicateItemVM(new DuplicateItem {
+		Path = $@"Z:\does\not\exist\{name}", GroupId = group, Similarity = 98.4f, IsImage = false, Flags = flags,
 		SizeLong = 700_000_000, FrameSize = "1280x720", Duration = TimeSpan.FromSeconds(754),
 		ThumbnailTimestamps = [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30)],
 	})) {
@@ -51,7 +51,7 @@ public class ComparerFrameControlsTests {
 	static async Task WithLoadedComparer(ThemeVariant variant, Action<ThumbnailComparer> body) {
 		HeadlessUi.Shell(); // the comparer takes the main window as its owner
 		var group = Guid.NewGuid();
-		var comparer = new ThumbnailComparer([new VideoWithFrames("left.mp4", group), new VideoWithFrames("right.mp4", group)]) {
+		var comparer = new ThumbnailComparer([new VideoWithFrames("left.mp4", group), new VideoWithFrames("right.mp4", group, VDF.Core.DuplicateFlags.Incomplete)]) {
 			RequestedThemeVariant = variant,
 		};
 		var vm = (ThumbnailComparerVM)comparer.DataContext!;

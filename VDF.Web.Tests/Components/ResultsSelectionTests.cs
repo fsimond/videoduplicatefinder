@@ -121,6 +121,28 @@ public sealed class ResultsSelectionTests : BunitContext {
 		Assert.Equal(["first.mp4"], page.Selected());
 	}
 
+	/// <summary>The one worth keeping is the file that can be read from start to end, whatever the others promise.</summary>
+	[Theory]
+	[InlineData("Keep Best")]
+	[InlineData("Lowest quality")]
+	[InlineData("Smallest file")]
+	[InlineData("Oldest (keep newest)")]
+	[InlineData("Newest (keep oldest)")]
+	[InlineData("100% equal groups")]
+	public void DamagedFiles_AreNotKeptInPlaceOfACompleteOne(string command) {
+		Add(holiday, "good.mp4", quality: 2);
+		foreach (int quality in new[] { 1, 3 })
+			Add(holiday, $"damaged{quality}.mp4", quality).Flags = DuplicateFlags.Incomplete;
+		var page = Open();
+
+		if (command == "Keep Best")
+			page.Press(command);
+		else
+			page.SelectCommand(command);
+
+		Assert.Equal(["damaged1.mp4", "damaged3.mp4"], page.Selected());
+	}
+
 	[Theory]
 	[InlineData("Invert selection")]
 	[InlineData("Lowest quality")]

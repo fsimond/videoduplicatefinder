@@ -25,6 +25,10 @@ namespace VDF.GUI.Tests {
 			Assert.Equal(ScanProfile.EditedAndAltered, ScanProfileMapper.Detect(settings));
 		}
 
+		/// <summary>By one frame, two films that had nothing in common matched once in 60 comparisons.</summary>
+		[Fact]
+		public void FreshDefaults_CompareVideosByThreeFrames() => Assert.Equal(3, new SettingsFile().Thumbnails);
+
 		[Fact]
 		public void Apply_SetsEveryManagedKnob() {
 			var settings = new SettingsFile();

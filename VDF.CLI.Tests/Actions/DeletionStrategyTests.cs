@@ -110,6 +110,22 @@ public class DeletionStrategyTests {
 		Assert.Contains(clip, toDelete);
 	}
 
+	/// <summary>A file that cannot be read in places can still have the best values of its group.</summary>
+	[Theory]
+	[InlineData(Strategy.LowestQuality)]
+	[InlineData(Strategy.SmallestFile)]
+	[InlineData(Strategy.ShortestDuration)]
+	[InlineData(Strategy.WorstResolution)]
+	[InlineData(Strategy.HundredPercentOnly)]
+	public void SelectForDeletion_DamagedFile_IsNotKeptInPlaceOfACompleteOne(Strategy strategy) {
+		var damaged = MakeItem(Group1, size: 9000, durationSeconds: 90, frameSizeInt: 3840, bitRateKbs: 9000);
+		damaged.Flags = DuplicateFlags.Incomplete;
+		var good = MakeItem(Group1, size: 1000);
+
+		foreach (var items in new[] { new[] { damaged, good }, [good, damaged] })
+			Assert.Equal([damaged], DeletionStrategy.SelectForDeletion(items, strategy));
+	}
+
 	// The copy of a clip is in a group with the other copy, and in one with the film the clip is from.
 	[Fact]
 	public void SelectForDeletion_FileKeptInOneGroup_IsNotDeletedInAnother() {

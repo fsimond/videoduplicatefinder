@@ -42,19 +42,21 @@ public class GrayBytesBench {
 	public float PercentageDifference() => GrayBytesUtils.PercentageDifference(_a, _b);
 
 	/// <summary>
-	/// Alternate compare path that skips black/white pixels. Now AVX2-vectorized like
-	/// <see cref="PercentageDifference"/>, but with mask-build + count overhead per block.
-	/// Parameterized over the four (ignoreBlack, ignoreWhite) flag combinations:
-	/// the (false, false) case short-circuits to <see cref="PercentageDifference"/>
-	/// and should match it exactly.
+	/// The comparison of two videos or images, which can skip black/white pixels. AVX2-vectorized
+	/// like <see cref="PercentageDifference"/>, but with mask-build + count overhead per block.
+	/// Parameterized over the four (ignoreBlack, ignoreWhite) flag combinations: without any,
+	/// it takes the sum <see cref="PercentageDifference"/> does.
 	/// </summary>
 	[Benchmark]
 	[Arguments(true, true)]
 	[Arguments(true, false)]
 	[Arguments(false, true)]
 	[Arguments(false, false)]
-	public float PercentageDifferenceWithoutSpecificPixels(bool ignoreBlack, bool ignoreWhite) =>
-		GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(_a, _b, ignoreBlack, ignoreWhite);
+	public float FrameDifference(bool ignoreBlack, bool ignoreWhite) {
+		FrameDifference result = default;
+		result.Add(_a, _b, ignoreBlack, ignoreWhite);
+		return result.Value;
+	}
 
 	/// <summary>
 	/// Horizontal-flip of the 32x32 gray frame for symmetry detection. AVX2 path uses

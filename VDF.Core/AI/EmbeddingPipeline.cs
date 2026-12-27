@@ -63,7 +63,8 @@ namespace VDF.Core.AI {
 		public bool Faulted => faulted;
 
 		public bool WantsEmbedding(FileEntry entry, double positionKey) =>
-			!faulted && !store.HasEmbedding(entry, positionKey);
+			!faulted && !store.HasEmbedding(entry, positionKey) &&
+			!(entry.grayBytes.TryGetValue(positionKey, out byte[]? gray) && gray == null); // the video cannot be read there
 
 		public void SubmitFrame(FileEntry entry, double positionKey, byte[] rgb224) {
 			if (faulted) {

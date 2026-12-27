@@ -305,6 +305,9 @@ else {
                                     @if (isBest) {
                                         <span class="badge-best">Best quality</span>
                                     }
+                                    @if (item.IsIncomplete) {
+                                        <span class="badge-incomplete" title="Some moments of this file cannot be read: it is damaged, was not copied or downloaded completely, or its picture ends before the sound. Keep Best and the Select menu keep a complete file instead.">incomplete</span>
+                                    }
                                     @if (item.Flags.HasFlag(VDF.Core.DuplicateFlags.PartialClip)) {
                                         <span class="badge-partial-clip">partial clip @item.PartialClipOffsetDisplay</span>
                                     }

@@ -175,7 +175,10 @@ namespace VDF.Core.ViewModels {
 			codec.Equals("tiff", StringComparison.OrdinalIgnoreCase));
 
 		public Guid GroupId { get; set; }
-		/// <summary>Encoded thumbnails (JPEG bytes; or the shared placeholder bytes when extraction failed).</summary>
+		/// <summary>
+		/// Encoded thumbnails (JPEG bytes; or the shared placeholder bytes when extraction failed). An empty one
+		/// stands for a moment that cannot be read, see <see cref="ThumbnailTimestamps"/> for which it is.
+		/// </summary>
 		[JsonIgnore]
 		public List<byte[]> ImageList { get; private set; } = new List<byte[]>();
 		/// <summary>
@@ -277,6 +280,10 @@ namespace VDF.Core.ViewModels {
 		/// <summary>This pair was found only by the AI embedding pass (chip in the results list).</summary>
 		[JsonIgnore]
 		public bool IsAiMatched => Flags.HasFlag(DuplicateFlags.AiMatched);
+
+		/// <summary>Part of this file cannot be read (chip in the results list), see <see cref="DuplicateFlags.Incomplete"/>.</summary>
+		[JsonIgnore]
+		public bool IsIncomplete => Flags.HasFlag(DuplicateFlags.Incomplete);
 
 		[JsonIgnore]
 		public Action? ThumbnailsUpdated;

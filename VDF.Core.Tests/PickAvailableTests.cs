@@ -24,8 +24,10 @@ namespace VDF.Core.Tests;
 /// that is not connected, or gone, and the only one left got marked.
 /// </summary>
 public class PickAvailableTests {
-	static DuplicateItem Item(string path, long size, bool clip = false) =>
-		new() { Path = path, SizeLong = size, Flags = clip ? DuplicateFlags.PartialClip : DuplicateFlags.None };
+	static DuplicateItem Item(string path, long size, bool clip = false, bool incomplete = false) => new() {
+		Path = path, SizeLong = size,
+		Flags = (clip ? DuplicateFlags.PartialClip : DuplicateFlags.None) | (incomplete ? DuplicateFlags.Incomplete : DuplicateFlags.None),
+	};
 
 	static string? Keep(DuplicateItem[] items, params string[] onDisk) =>
 		QualityRanker.PickAvailable(items, item => item, candidates => candidates.MaxBy(item => item.SizeLong)!, onDisk.Contains)?.Path;
@@ -59,5 +61,29 @@ public class PickAvailableTests {
 
 		Assert.Equal("better clip", Keep(items, "clip", "better clip"));
 		Assert.Equal("clip", Keep(items, "clip"));
+	}
+
+	/// <summary>A file that cannot be read in places can still be the largest, and its header can promise the best quality.</summary>
+	[Fact]
+	public void ADamagedFile_IsKeptOnlyWhenThereIsNoOther() {
+		DuplicateItem[] items = [Item("damaged", 9, incomplete: true), Item("best", 3), Item("good", 2), Item("damaged too", 1, incomplete: true)];
+
+		Assert.Equal("best", Keep(items, "damaged", "best", "good", "damaged too"));
+		Assert.Equal("good", Keep(items, "damaged", "good"));
+		Assert.Equal("damaged", Keep(items, "damaged", "damaged too"));
+		Assert.Equal("damaged too", Keep(items, "damaged too"));
+		Assert.Equal("best", Keep(items));
+	}
+
+	[Fact]
+	public void ADamagedVideo_IsNotKeptInPlaceOfAClip() {
+		DuplicateItem[] items = [Item("film", 9, incomplete: true), Item("clip", 1, clip: true)];
+
+		// The clip may show the very part that is missing from the film.
+		Assert.Null(Keep(items, "film", "clip"));
+		Assert.Null(Keep(items, "clip"));
+		Assert.Equal("film", Keep(items, "film"));
+		Assert.Equal("film", Keep([Item("film", 9, incomplete: true), Item("clip", 1, clip: true, incomplete: true)], "film", "clip"));
+		Assert.Equal("copy", Keep([.. items, Item("copy", 2)], "film", "clip", "copy"));
 	}
 }

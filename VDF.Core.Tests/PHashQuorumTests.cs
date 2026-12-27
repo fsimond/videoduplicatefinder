@@ -181,11 +181,12 @@ public class PHashQuorumTests {
 	[Fact]
 	public void FlippedPHashesComputePerPositionOrNotAtAll() {
 		// The flip path precomputes one hash per position (once per entry, never
-		// per pair). Any unhashable position disables the flip check entirely.
-		var good = new byte[]?[] { new byte[GraySize], new byte[GraySize] };
-		ulong[]? hashes = ScanEngine.ComputePHashesFromGray(good);
+		// per pair). Any unhashable position disables the flip check entirely; one
+		// that cannot be read just has no hash.
+		var good = new byte[]?[] { new byte[GraySize], null, new byte[GraySize] };
+		ulong?[]? hashes = ScanEngine.ComputePHashesFromGray(good);
 		Assert.NotNull(hashes);
-		Assert.Equal(2, hashes!.Length);
+		Assert.Equal([true, false, true], hashes!.Select(h => h.HasValue));
 
 		var legacy = new byte[]?[] { new byte[GraySize], new byte[16 * 16] };
 		Assert.Null(ScanEngine.ComputePHashesFromGray(legacy));

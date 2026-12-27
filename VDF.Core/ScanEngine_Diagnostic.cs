@@ -201,7 +201,11 @@ namespace VDF.Core {
 						}
 					}
 					else {
-						string SampledAt(FileEntry e) => string.Join(", ", positions.Select(p => FormatSeconds(e.GetGrayBytesIndex(p, Settings.MaxSamplingDurationSeconds))));
+						string SampledAt(FileEntry e) {
+							ILookup<bool, string> moments = positions.Select(p => e.GetGrayBytesIndex(p, Settings.MaxSamplingDurationSeconds))
+								.ToLookup(p => e.grayBytes.GetValueOrDefault(p) != null, FormatSeconds);
+							return string.Join(", ", moments[true]) + (moments[false].Any() ? $" (cannot be read at {string.Join(", ", moments[false])})" : "");
+						}
 						sb.AppendLine($"{labels[i]}: sampled at {SampledAt(entry)}{(entry.ForNextFullSecond(Settings.MaxSamplingDurationSeconds) is { } next ? $"; ends just before {FormatSeconds(next.mediaInfo!.Duration.TotalSeconds)}, so also at {SampledAt(next)}" : "")}");
 					}
 				}
@@ -295,21 +299,35 @@ namespace VDF.Core {
 			bool isDuplicate = CheckIfDuplicate(a, null, null, b, out float difference);
 			float similarity = 1f - difference;
 
+			// Only the frames both files have are compared.
+			List<int> frames = Enumerable.Range(0, a.compareGray!.Length).Where(j => a.compareGray[j] != null && b.compareGray![j] != null).ToList();
+			int requiredFrames = FileEntry.RequiredFrames(a.compareGray.Length);
+			void AppendMissingFrame(int j) =>
+				sb.AppendLine($"Frame {j + 1}: not compared, {(a.compareGray[j] != null ? "B" : b.compareGray![j] != null ? "A" : "neither file")} cannot be read there");
+			FrameDifference allFrames = default;
+			foreach (int j in frames)
+				allFrames.Add(a.compareGray[j]!, b.compareGray![j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels);
+			float graySimilarity = 1f - allFrames.Value;
+
 			// Per-frame breakdown for the grayscale path. CheckIfDuplicate exits early
 			// once the accumulated difference exceeds the limit and then reports no
 			// meaningful difference value, so the displayed similarity is recomputed
 			// here from all frames (the pass/fail verdict above is authoritative).
-			if (!a.IsImage && !usePHash) {
-				float diffSum = 0f;
+			if (!usePHash) {
 				for (int j = 0; j < positions.Count; j++) {
-					float frameDiff = Settings.IgnoreBlackPixels || Settings.IgnoreWhitePixels ?
-						GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(a.compareGray![j]!, b.compareGray![j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels) :
-						GrayBytesUtils.PercentageDifference(a.compareGray![j]!, b.compareGray![j]!);
-					diffSum += frameDiff;
-					if (positions.Count > 1)
-						sb.AppendLine($"Frame {j + 1}: {FormatSimilarity(1f - frameDiff)}");
+					if (a.IsImage || positions.Count == 1)
+						break;
+					if (!frames.Contains(j)) {
+						AppendMissingFrame(j);
+						continue;
+					}
+					FrameDifference frame = default;
+					frame.Add(a.compareGray[j]!, b.compareGray![j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels);
+					sb.AppendLine($"Frame {j + 1}: {(float.IsNaN(frame.Value) ? "nothing to compare, every pixel is ignored" : FormatSimilarity(1f - frame.Value))}");
 				}
-				similarity = 1f - diffSum / positions.Count;
+				similarity = graySimilarity;
+				if (allFrames.HiddenShare > FrameDifference.FreeHiddenShare)
+					sb.AppendLine($"The ignored pixels hide differences on {(allFrames.HiddenShare * 100f).ToString("0", inv)}% of the picture. Beyond {(FrameDifference.FreeHiddenShare * 100f).ToString("0", inv)}% they lower the similarity.");
 			}
 			if (usePHash && (a.comparePHashes == null || b.comparePHashes == null)) {
 				sb.AppendLine("FAIL — the pHash could not be computed for at least one file; in pHash mode such files never match.");
@@ -324,15 +342,18 @@ namespace VDF.Core {
 				int passCount = 0;
 				float simSum = 0f;
 				for (int j = 0; j < positions.Count; j++) {
-					bool framePass = pHash.PHashCompare.IsDuplicateByPercent(a.comparePHashes![j], b.comparePHashes![j], out float frameSimilarity, Settings.Percent / 100f, strict: true);
+					if (a.comparePHashes![j] is not { } hashA || b.comparePHashes![j] is not { } hashB) {
+						AppendMissingFrame(j);
+						continue;
+					}
+					bool framePass = pHash.PHashCompare.IsDuplicateByPercent(hashA, hashB, out float frameSimilarity, Settings.Percent / 100f, strict: true);
 					if (framePass) passCount++;
 					simSum += frameSimilarity;
 					if (positions.Count > 1)
 						sb.AppendLine($"Frame {j + 1}: {FormatSimilarity(frameSimilarity)}{(framePass ? "" : " (below threshold)")}");
 				}
-				similarity = positions.Count > 0 ? simSum / positions.Count : 0f;
-				int requiredMatches = Math.Max(1, (int)Math.Ceiling(positions.Count * Math.Clamp(Settings.PHashRequiredMatchingSampleRatio, 0.01f, 1f)));
-				sb.AppendLine($"Frames passing the similarity threshold: {passCount} of {positions.Count} — required: {requiredMatches}");
+				similarity = frames.Count > 0 ? simSum / frames.Count : 0f;
+				sb.AppendLine($"Frames passing the similarity threshold: {passCount} of {frames.Count} — required: {GetRequiredSampleMatches(frames.Count)}");
 			}
 
 			sb.AppendLine($"Similarity: {FormatSimilarity(similarity)} — required: at least {Settings.Percent.ToString("0.#", inv)}%");
@@ -341,7 +362,7 @@ namespace VDF.Core {
 			bool flipped = false;
 			if (Settings.CompareHorizontallyFlipped) {
 				byte[]?[] flippedGray = CreateFlippedGrayBytes(a);
-				ulong[]? flippedPHashes = usePHash ? ComputePHashesFromGray(flippedGray) : null;
+				ulong?[]? flippedPHashes = usePHash ? ComputePHashesFromGray(flippedGray) : null;
 				if (CheckIfDuplicate(a, flippedGray, flippedPHashes, b, out float flippedDifference)) {
 					sb.AppendLine($"Horizontally flipped similarity: {FormatSimilarity(1f - flippedDifference)}");
 					if (!isDuplicate || flippedDifference < difference) {
@@ -368,6 +389,10 @@ namespace VDF.Core {
 			if (isDuplicate) {
 				sb.AppendLine($"PASS — the files are considered visually similar{(flipped ? " (as a horizontally flipped match)" : "")}.");
 			}
+			else if (frames.Count < requiredFrames) {
+				sb.AppendLine($"FAIL — only {frames.Count} of {positions.Count} sampled frames can be read in both files, at least {requiredFrames} are needed.");
+				failures.Add("Too few of the sampled frames can be read in both files. They may be damaged or incomplete.");
+			}
 			else {
 				sb.AppendLine("FAIL — the similarity is below the configured minimum.");
 				failures.Add($"Visual similarity is {FormatSimilarity(similarity)} but at least {Settings.Percent.ToString("0.#", inv)}% is required.");
@@ -375,12 +400,6 @@ namespace VDF.Core {
 					hints.Add($"Lower the minimum similarity below {FormatSimilarity(similarity)} to catch this pair — but beware of false positives at low values.");
 				if (usePHash) {
 					// Tell the user whether the grayscale method would have caught the pair.
-					float graySum = 0f;
-					for (int j = 0; j < positions.Count; j++)
-						graySum += Settings.IgnoreBlackPixels || Settings.IgnoreWhitePixels ?
-							GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(a.compareGray![j]!, b.compareGray![j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels) :
-							GrayBytesUtils.PercentageDifference(a.compareGray![j]!, b.compareGray![j]!);
-					float graySimilarity = 1f - graySum / positions.Count;
 					sb.AppendLine($"For reference, grayscale similarity (pHash disabled): {FormatSimilarity(graySimilarity)}");
 					if (graySimilarity >= Settings.Percent / 100f)
 						hints.Add("Disabling perceptual hashing (pHash) would detect this pair — the grayscale comparison passes.");

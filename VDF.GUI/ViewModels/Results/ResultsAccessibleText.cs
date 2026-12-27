@@ -28,6 +28,7 @@ namespace VDF.GUI.ViewModels {
 		public string Best { get; init; } = "best";
 		public string AlreadyDeleted { get; init; } = "already deleted";
 		public string Offline { get; init; } = "offline";
+		public string Incomplete { get; init; } = "incomplete";
 		public string AiMatched { get; init; } = "AI match";
 		public string Checked { get; init; } = "checked";
 		/// <summary>Details panel line for the audio track languages; also spoken.</summary>
@@ -59,6 +60,7 @@ namespace VDF.GUI.ViewModels {
 				parts.Add(info.Duration.ToString(@"hh\:mm\:ss", culture));
 			if (isBest) parts.Add(words.Best);
 			if (info.IsAiMatched) parts.Add(words.AiMatched);
+			if (info.IsIncomplete) parts.Add(words.Incomplete);
 			if (isTombstone) parts.Add(words.AlreadyDeleted);
 			if (isOffline) parts.Add(words.Offline);
 			string? folder = Path.GetDirectoryName(info.Path);

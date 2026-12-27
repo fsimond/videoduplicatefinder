@@ -948,6 +948,15 @@
                                FontSize="10" FontWeight="Bold"
                                Foreground="{DynamicResource VdfGoodBrush}" />
                   </Border>
+                  <Border IsVisible="{Binding Item.ItemInfo.IsIncomplete}"
+                          Background="{DynamicResource VdfWarnSoftBrush}"
+                          BorderBrush="{DynamicResource VdfWarnBorderBrush}" BorderThickness="1"
+                          CornerRadius="3" Padding="5,0" VerticalAlignment="Center"
+                          ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[DupList.IncompleteTooltip]}">
+                    <TextBlock Text="{Binding Source={x:Static local:App.Lang}, Path=[DupList.Incomplete]}"
+                               FontSize="10" FontWeight="Bold"
+                               Foreground="{DynamicResource VdfWarnBrush}" />
+                  </Border>
                   <Border IsVisible="{Binding Item.IsTombstone}"
                           Background="{DynamicResource VdfTombBrush}"
                           CornerRadius="3" Padding="5,0" VerticalAlignment="Center"
