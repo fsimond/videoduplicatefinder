@@ -145,6 +145,21 @@ public sealed class DecodeWorkerTests : IDisposable {
 		Assert.True(reference!.Length >= 15, $"expected ~20 fingerprint words, got {reference.Length}");
 		Assert.Equal(reference, isolated);
 		Assert.NotEmpty(progress); // forwarded from the worker
+
+		// The near-miss check reads a clip again with its start moved. That read belongs in a
+		// worker too; the FFmpeg process, its fallback, reports no progress.
+		progress.Clear();
+		uint[][]? isolatedShifted = ChromaprintEngine.ExtractShiftedFingerprints(file, false, default, progress.Add);
+		// Without a listener, as the near-miss check and the file pair test call it, the worker
+		// reports progress all the same; that must not break the conversation.
+		Assert.Equal(isolatedShifted, ChromaprintEngine.ExtractShiftedFingerprints(file, false));
+		Assert.Equal(reference, ChromaprintEngine.ExtractFingerprint(file, false));
+		UseInProcessNative();
+		uint[][]? shifted = ChromaprintEngine.ExtractShiftedFingerprints(file, false);
+		Assert.NotNull(shifted);
+		Assert.Equal(ChromaprintEngine.SubSecondSteps - 1, shifted!.Length);
+		Assert.Equal(shifted, isolatedShifted);
+		Assert.NotEmpty(progress);
 	}
 
 	[SkippableFact]

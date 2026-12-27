@@ -114,8 +114,8 @@ public class PartialClipVisualGateTests {
 	public void ClipRejectedByItsFirstSource_IsGivenToTheNextCandidate() {
 		var engine = new ScanEngine();
 		var matches = new[] {
-			(sourceIdx: 0, clipIdx: 2, sim: 0.95f, offsetSec: 10),
-			(sourceIdx: 1, clipIdx: 2, sim: 0.92f, offsetSec: 0),
+			(sourceIdx: 0, clipIdx: 2, sim: 0.95f, offsetSec: 10d),
+			(sourceIdx: 1, clipIdx: 2, sim: 0.92f, offsetSec: 0d),
 		};
 
 		var assignments = engine.AssignAndVerifyPartialClips(Videos, matches,
@@ -131,9 +131,9 @@ public class PartialClipVisualGateTests {
 	public void EveryPairIsVerifiedAtMostOnce_AndPassingPairsKeepTheirGroup() {
 		var engine = new ScanEngine();
 		var matches = new[] {
-			(sourceIdx: 0, clipIdx: 2, sim: 0.95f, offsetSec: 10),
-			(sourceIdx: 0, clipIdx: 3, sim: 0.95f, offsetSec: 20),
-			(sourceIdx: 1, clipIdx: 2, sim: 0.92f, offsetSec: 0),
+			(sourceIdx: 0, clipIdx: 2, sim: 0.95f, offsetSec: 10d),
+			(sourceIdx: 0, clipIdx: 3, sim: 0.95f, offsetSec: 20d),
+			(sourceIdx: 1, clipIdx: 2, sim: 0.92f, offsetSec: 0d),
 		};
 		var verified = new List<(FileEntry, FileEntry)>();
 
@@ -154,8 +154,8 @@ public class PartialClipVisualGateTests {
 	public void ClipFailingEveryCandidate_IsDropped() {
 		var engine = new ScanEngine();
 		var matches = new[] {
-			(sourceIdx: 0, clipIdx: 2, sim: 0.95f, offsetSec: 10),
-			(sourceIdx: 1, clipIdx: 2, sim: 0.92f, offsetSec: 0),
+			(sourceIdx: 0, clipIdx: 2, sim: 0.95f, offsetSec: 10d),
+			(sourceIdx: 1, clipIdx: 2, sim: 0.92f, offsetSec: 0d),
 		};
 		int calls = 0;
 

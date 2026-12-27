@@ -15,6 +15,7 @@
 //
 
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.InteropServices;
 using VDF.Core.Chromaprint;
 using VDF.Core.Chromaprint.Pipeline;
@@ -43,18 +44,41 @@ namespace VDF.Core.FFTools {
 		/// Returns <c>null</c> when the file has no audio stream or extraction fails.
 		/// Returns an empty array when the file has no usable audio.
 		/// </summary>
-		internal static uint[]? ExtractFingerprint(string filePath, bool extendedLogging, CancellationToken ct = default, Action<double>? onProgress = null) {
+		internal static uint[]? ExtractFingerprint(string filePath, bool extendedLogging, CancellationToken ct = default, Action<double>? onProgress = null) =>
+			ExtractFingerprints(filePath, extendedLogging, s_unshifted, ct, onProgress)?[0];
+
+		/// <summary>Number of steps one fingerprint block (one second) is divided into by <see cref="ExtractShiftedFingerprints"/>.</summary>
+		internal const int SubSecondSteps = 8;
+
+		// Sample counts to skip before the first block.
+		static readonly int[] s_unshifted = { 0 };
+		static readonly int[] s_subSecondShifts = Enumerable.Range(1, SubSecondSteps - 1).Select(k => k * TargetSampleRate / SubSecondSteps).ToArray();
+
+		/// <summary>
+		/// Fingerprints <paramref name="filePath"/> with its start moved by 1/8 to 7/8 of a second
+		/// (index 0 is 1/8), all from one read of the file. The blocks of a fingerprint are one second
+		/// long and counted from the file's own start, so an excerpt cut between two blocks of its source
+		/// does not line up with them (#935); one of these does, to within 1/16 of a second.
+		/// The last block is left out: it covers less than a second, unlike the source's block there.
+		/// Returns <c>null</c> when extraction fails.
+		/// </summary>
+		internal static uint[][]? ExtractShiftedFingerprints(string filePath, bool extendedLogging, CancellationToken ct = default, Action<double>? onProgress = null) =>
+			ExtractFingerprints(filePath, extendedLogging, s_subSecondShifts, ct, onProgress)?
+				.Select(fingerprint => fingerprint.Length == 0 ? fingerprint : fingerprint[..^1]).ToArray();
+
+		/// <summary>One fingerprint per entry of <paramref name="shifts"/>; all empty when the file has no usable audio.</summary>
+		internal static uint[][]? ExtractFingerprints(string filePath, bool extendedLogging, int[] shifts, CancellationToken ct, Action<double>? onProgress) {
 			// Isolated native decoding: a decode worker runs this method. A worker that crashed or
-			// hung on the file yields null like any failed extraction (the entry is flagged and
-			// not retried unless "Always retry failed sampling"); no worker: the FFmpeg process.
+			// hung on the file yields null like any failed extraction (a scan flags the entry and
+			// does not retry it unless "Always retry failed sampling"); no worker: the FFmpeg process.
 			if (FfmpegEngine.DecodeWorkers is { } pool) {
-				uint[]? fingerprint = pool.ExtractAudioFingerprint(filePath, extendedLogging, ct, onProgress, out var outcome);
+				uint[][]? fingerprints = pool.ExtractAudioFingerprints(filePath, shifts, extendedLogging, ct, onProgress, out var outcome);
 				if (outcome != DecodeWorker.WorkerOutcome.Unavailable)
-					return fingerprint;
+					return fingerprints;
 			}
 			if (FfmpegEngine.UseNativeBinding) {
 				try {
-					return ExtractFingerprintNative(filePath, extendedLogging, ct, onProgress);
+					return ExtractFingerprintsNative(filePath, extendedLogging, shifts, ct, onProgress);
 				}
 				catch (Exception e) {
 					Logger.Instance.Warn(
@@ -62,11 +86,44 @@ namespace VDF.Core.FFTools {
 						$"falling back to process mode. Exception: {e.Message}");
 				}
 			}
-			return ExtractFingerprintProcess(filePath, extendedLogging, ct);
+			return ExtractFingerprintsProcess(filePath, extendedLogging, shifts, ct);
+		}
+
+		/// <summary>Feeds one PCM stream to a fingerprinter per shift, each skipping its first samples.</summary>
+		sealed class ShiftedFingerprinter {
+			readonly ChromaContext[] contexts;
+			readonly int[] samplesToSkip;
+
+			internal ShiftedFingerprinter(int[] shifts) {
+				samplesToSkip = (int[])shifts.Clone();
+				contexts = new ChromaContext[shifts.Length];
+				for (int i = 0; i < contexts.Length; i++) {
+					contexts[i] = new ChromaContext();
+					contexts[i].Start();
+				}
+			}
+
+			internal void Feed(ReadOnlySpan<short> samples) {
+				for (int i = 0; i < contexts.Length; i++) {
+					int skip = Math.Min(samplesToSkip[i], samples.Length);
+					samplesToSkip[i] -= skip;
+					if (skip < samples.Length)
+						contexts[i].Feed(samples[skip..]);
+				}
+			}
+
+			internal uint[][] Finish() {
+				var fingerprints = new uint[contexts.Length][];
+				for (int i = 0; i < contexts.Length; i++) {
+					contexts[i].Finish();
+					fingerprints[i] = contexts[i].GetRawFingerprint();
+				}
+				return fingerprints;
+			}
 		}
 
 		/// <summary>Native path: uses FFmpeg.AutoGen bindings — no process spawning.</summary>
-		static uint[]? ExtractFingerprintNative(string filePath, bool extendedLogging, CancellationToken ct, Action<double>? onProgress) {
+		static uint[][]? ExtractFingerprintsNative(string filePath, bool extendedLogging, int[] shifts, CancellationToken ct, Action<double>? onProgress) {
 			var sw = extendedLogging ? Stopwatch.StartNew() : null;
 
 			// Suppress noisy FFmpeg warnings (e.g. AAC "Could not update timestamps
@@ -79,10 +136,9 @@ namespace VDF.Core.FFTools {
 			try {
 				using var decoder = new AudioStreamDecoder(filePath, TargetSampleRate, ct);
 				if (!decoder.HasAudioStream)
-					return Array.Empty<uint>();
+					return Array.ConvertAll(shifts, _ => Array.Empty<uint>());
 
-				var ctx = new ChromaContext();
-				ctx.Start();
+				var ctx = new ShiftedFingerprinter(shifts);
 				int totalSamples = decoder.DecodeAll(samples => ctx.Feed(samples), ct, onProgress);
 
 				if (ct.IsCancellationRequested)
@@ -91,13 +147,12 @@ namespace VDF.Core.FFTools {
 				if (totalSamples < Chroma.FrameSize) // too short to fingerprint
 					return null;
 
-				ctx.Finish();
-				var result = ctx.GetRawFingerprint();
+				uint[][] result = ctx.Finish();
 
 				if (extendedLogging)
 					Logger.Instance.Info($"[ChromaprintEngine] {Path.GetFileName(filePath)}: " +
 						$"native, total={sw!.ElapsedMilliseconds}ms, " +
-						$"samples={totalSamples}, blocks={result.Length}, " +
+						$"samples={totalSamples}, blocks={result[0].Length}, " +
 						$"thread={Environment.CurrentManagedThreadId}");
 
 				return result;
@@ -108,7 +163,7 @@ namespace VDF.Core.FFTools {
 		}
 
 		/// <summary>CLI fallback: spawns an FFmpeg process and streams PCM from stdout.</summary>
-		static uint[]? ExtractFingerprintProcess(string filePath, bool extendedLogging, CancellationToken ct) {
+		static uint[][]? ExtractFingerprintsProcess(string filePath, bool extendedLogging, int[] shifts, CancellationToken ct) {
 			var psi = new ProcessStartInfo {
 				FileName = FfmpegEngine.FFmpegPath,
 				CreateNoWindow = true,
@@ -147,11 +202,10 @@ namespace VDF.Core.FFTools {
 					process.BeginErrorReadLine();
 				}
 
-				// Stream PCM directly into ChromaContext in small chunks instead of
+				// Stream PCM directly into the fingerprinter in small chunks instead of
 				// buffering the entire audio into memory.  This allows Chromaprint to
 				// process frames in parallel with FFmpeg's decode and keeps memory flat.
-				var ctx = new ChromaContext();
-				ctx.Start();
+				var ctx = new ShiftedFingerprinter(shifts);
 
 				var stream = process.StandardOutput.BaseStream;
 				var buf = new byte[ReadBufferSize];
@@ -227,13 +281,12 @@ namespace VDF.Core.FFTools {
 				if (totalBytes < Chroma.FrameSize * 2) // too short to fingerprint
 					return null;
 
-				ctx.Finish();
-				var result = ctx.GetRawFingerprint();
+				uint[][] result = ctx.Finish();
 
 				if (extendedLogging)
 					Logger.Instance.Info($"[ChromaprintEngine] {Path.GetFileName(filePath)}: " +
 						$"process, total={sw!.ElapsedMilliseconds}ms, " +
-						$"pcm={totalBytes / 1024}KB, blocks={result.Length}");
+						$"pcm={totalBytes / 1024}KB, blocks={result[0].Length}");
 
 				return result;
 			}

@@ -214,8 +214,11 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		static void HandleAudio(BinaryReader reader, BinaryWriter writer, object writeLock) {
 			DecodeConfig config = DecodeConfig.Read(reader);
 			string path = reader.ReadString();
+			var shifts = new int[ReadCount(reader)];
+			for (int i = 0; i < shifts.Length; i++)
+				shifts[i] = reader.ReadInt32();
 			config.Apply();
-			uint[]? fingerprint = ChromaprintEngine.ExtractFingerprint(path, config.ExtendedLogging, CancellationToken.None, progress => {
+			uint[][]? fingerprints = ChromaprintEngine.ExtractFingerprints(path, config.ExtendedLogging, shifts, CancellationToken.None, progress => {
 				lock (writeLock) {
 					writer.Write((byte)FrameKind.Progress);
 					writer.Write(progress);
@@ -223,12 +226,15 @@ namespace VDF.Core.FFTools.DecodeWorker {
 				}
 			});
 			WriteResult(writer, writeLock, w => {
-				w.Write(fingerprint != null);
-				if (fingerprint == null)
+				w.Write(fingerprints != null);
+				if (fingerprints == null)
 					return;
-				w.Write(fingerprint.Length);
-				foreach (uint word in fingerprint)
-					w.Write(word);
+				w.Write(fingerprints.Length);
+				foreach (uint[] fingerprint in fingerprints) {
+					w.Write(fingerprint.Length);
+					foreach (uint word in fingerprint)
+						w.Write(word);
+				}
 			});
 		}
 
