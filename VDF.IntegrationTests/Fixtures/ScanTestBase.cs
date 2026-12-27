@@ -66,12 +66,13 @@ public abstract class ScanTestBase : IDisposable {
 		$"-vf tpad=start={(int)(25 * seconds)},realtime,trim=start_frame={(int)(25 * seconds)}";
 
 	/// <summary>Copies of one clip, so that a complete scan reports every one of them.</summary>
-	protected string[] MakeCopies(int count) {
+	protected string[] MakeCopies(int count, string? clip = null) {
 		Skip.If(!Fixture.FfmpegCliAvailable, Fixture.FfmpegNotFoundReason);
-		Skip.If(Fixture.H264_8bit == null, "H264 test video not generated");
+		clip ??= Fixture.H264_8bit;
+		Skip.If(clip == null, "H264 test video not generated");
 		var copies = Enumerable.Range(1, count).Select(i => Path.Combine(Videos, $"copy{i}.mp4")).ToArray();
 		foreach (string copy in copies)
-			File.Copy(Fixture.H264_8bit!, copy);
+			File.Copy(clip!, copy);
 		return copies;
 	}
 

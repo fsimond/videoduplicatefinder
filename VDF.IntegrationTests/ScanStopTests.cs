@@ -17,7 +17,10 @@
 
 using System.Diagnostics;
 using VDF.Core;
+using VDF.Core.FFTools;
+using VDF.Core.FFTools.DecodeWorker;
 using VDF.Core.Utils;
+using VDF.IntegrationTests.FFTools;
 using VDF.IntegrationTests.Fixtures;
 
 namespace VDF.IntegrationTests;
@@ -78,6 +81,39 @@ public sealed class ScanStopTests(FfmpegFixture fixture) : ScanTestBase(fixture)
 		Assert.InRange(watch.Elapsed.TotalSeconds, 0, 10); // running FFmpeg processes are not waited for
 		Assert.Equal(copies, Found(engine));
 		Assert.All(Marks(), m => Assert.Equal((EntryFlags)0, m));
+	}
+
+	/// <summary>A decode worker that Stop ends in the middle of a file has not crashed on it.</summary>
+	[SkippableFact]
+	public async Task StopWhileWorkersDecode_BlamesNoFile() {
+		Skip.If(!Fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		string? cli = DecodeWorkerTests.FindCli();
+		Skip.If(cli == null, "vdf-cli build not found next to the test project");
+		string[] copies = MakeCopies(16, Fixture.H264_SingleKeyframe); // slow to decode
+		DecodeWorkerPool.ConfigureLauncher(cli);
+		var engine = NewEngine();
+		(engine.Settings.UseNativeFfmpegBinding, engine.Settings.IsolateNativeDecoding) = (true, true);
+		engine.ScanAborted += (_, _) => {
+			if (_aborted == 1)
+				engine.StartSearch();
+		};
+		Task listed = Next(h => engine.FilesEnumerated += h), done = Next(h => engine.ScanDone += h);
+		try {
+			engine.StartSearch();
+			await listed;
+			Assert.True(SpinWait.SpinUntil(() => FfmpegEngine.DecodeWorkers!.StartedCount > 0, TimeSpan.FromSeconds(30)));
+			await Task.Delay(150); // it is decoding now
+			engine.Stop();
+			await done;
+
+			Assert.Equal((1, 1, 1), (_aborted, _hashed, _done));
+			Assert.Equal(copies.Order(), Found(engine));
+			Assert.All(Marks(), m => Assert.Equal((EntryFlags)0, m));
+			Assert.DoesNotContain(TakeMessages(), m => m.Contains("crashed"));
+		}
+		finally {
+			FfmpegEngine.DecodeWorkers?.Dispose();
+		}
 	}
 
 	[SkippableFact]

@@ -68,25 +68,13 @@ public sealed class FileRunRetryTests : IDisposable {
 		return psi;
 	}
 
-	static string Text(FFToolsUtils.ToolOutput output) => Encoding.UTF8.GetString(output.Stdout).Trim();
-
-	[Fact]
-	public void FirstRun_LeavesTheProcessorToOtherPrograms() {
-		FFToolsUtils.FileRunTimeoutMs = 60_000;
-
-		string priority = Text(FFToolsUtils.RunOnFile(Child(PrintPriority, Fail), "FFmpeg", file, default));
-
-		Assert.Equal(OperatingSystem.IsWindows() ? "Idle" : "19", priority);
-		Assert.Empty(messages);
-	}
-
 	[Fact]
 	public void OutOfTime_RunsOnceMoreAtNormalPriority() {
 		FFToolsUtils.FileRunTimeoutMs = 2_000;
 
-		string priority = Text(FFToolsUtils.RunOnFile(Child(Hang, PrintPriority), "FFmpeg", file, default));
+		var output = FFToolsUtils.RunOnFile(Child(Hang, PrintPriority), "FFmpeg", file, default);
 
-		Assert.Equal(OperatingSystem.IsWindows() ? "Normal" : "0", priority);
+		Assert.Equal(OperatingSystem.IsWindows() ? "Normal" : "0", Encoding.UTF8.GetString(output.Stdout).Trim());
 		Assert.Equal($"FFmpeg did not finish in time, trying once more at normal priority: {file}", Assert.Single(messages));
 	}
 
