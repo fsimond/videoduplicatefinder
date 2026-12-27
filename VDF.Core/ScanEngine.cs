@@ -53,6 +53,11 @@ namespace VDF.Core {
 
 		internal PauseTokenSource pauseTokenSource = new();
 		CancellationTokenSource cancelationTokenSource = new();
+		// Held while a scan starts or ends, so that a second start, a Pause or a Stop at the same
+		// moment sees either the whole scan or none.
+		readonly object scanLock = new();
+		// The database save a pause started; the scan does not end before it is written.
+		Task pauseFlush = Task.CompletedTask;
 		internal readonly List<float> positionList = new();
 		// The video compare switches from the linear pair loop to duration buckets at this
 		// many videos (avoids bucket overhead on small libraries). Internal so tests can
@@ -72,8 +77,8 @@ namespace VDF.Core {
 											Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
 		// The main process yields CPU to foreground apps while a scan runs, restored the
-		// instant scanning ends — hooked on the setter so EVERY exit path (done/abort/stop
-		// via CancelAllTasks) restores. BelowNormal only cedes under contention, so an
+		// instant scanning ends — hooked on the setter so EVERY exit path (done/abort/stop)
+		// restores. BelowNormal only cedes under contention, so an
 		// unattended scan still runs at full speed. Best-effort.
 		bool isScanning {
 			get;
@@ -357,6 +362,8 @@ namespace VDF.Core {
 		/// fingerprints every video, so a later compare-only run has them.
 		/// </param>
 		public async void StartSearch(bool searchAndCompare = true, bool compareFollows = false) {
+			if (!TryBeginScan())
+				return;
 			try {
 				PrepareSearch();
 				deferredAudioPending = false;
@@ -404,25 +411,60 @@ namespace VDF.Core {
 				// the scan reach this save (#803-style race).
 				lock (checkpointLock)
 					DatabaseUtils.SaveDatabase();
+				if (cancelationTokenSource.IsCancellationRequested) {
+					AbortScan(new OperationCanceledException());
+					return;
+				}
+				// Search only: the frontend may start the compare from the event.
+				if (!searchAndCompare)
+					EndScan();
 				BuildingHashesDone?.Invoke(this, new EventArgs());
-				if (!cancelationTokenSource.IsCancellationRequested) {
-					if (searchAndCompare)
-						StartCompare();
-					else
-						isScanning = false; // search-only: no StartCompare to clear it
-				}
-				else {
-					ScanAborted?.Invoke(this, new EventArgs());
-					Logger.Instance.Info(T("Log.ScanAborted"));
-					isScanning = false;
-				}
+				if (searchAndCompare)
+					await Compare();
 			}
 			catch (Exception ex) {
-				AbortScanOnError(ex);
+				AbortScan(ex);
 			}
 		}
 
 		public async void StartCompare() {
+			if (TryBeginScan())
+				await Compare();
+		}
+
+		/// <summary>
+		/// Claims the engine for one scan or compare. Refused while another one runs or still winds
+		/// down after a Stop: a scan started in that gap took the files the old one was still reading
+		/// for the cause of a crash, marked them as failed and missed their duplicates.
+		/// </summary>
+		bool TryBeginScan() {
+			CancellationTokenSource previous;
+			lock (scanLock) {
+				if (isScanning) {
+					Logger.Instance.Warn("Another scan is still running or stopping, so the new one was not started.");
+					return false;
+				}
+				isScanning = true;
+				previous = cancelationTokenSource;
+				cancelationTokenSource = new CancellationTokenSource();
+				pauseTokenSource = new PauseTokenSource();
+			}
+			previous.Cancel(); // ends the thumbnail loading of the results this scan replaces
+			return true;
+		}
+
+		/// <summary>
+		/// Frees the engine for the next scan. The event that reports the end is raised after this,
+		/// and nothing of the finished scan runs after the event.
+		/// </summary>
+		void EndScan() {
+			lock (scanLock) {
+				pauseFlush.Wait(); // the next scan reads the database file
+				isScanning = false;
+			}
+		}
+
+		async Task Compare() {
 			try {
 				// Standalone compare runs (GUI compare-only rescan, CLI compare command) get
 				// their own log session; a compare chained to StartSearch stays in the scan's.
@@ -448,7 +490,7 @@ namespace VDF.Core {
 					// The passes swallow their internal OperationCanceledExceptions, so a
 					// Stop pressed during any of them would otherwise fall through to
 					// ScanDone and present partial results as a completed scan.
-					AbortScanOnError(new OperationCanceledException());
+					AbortScan(new OperationCanceledException());
 					return;
 				}
 				SearchTimer.Stop();
@@ -460,18 +502,18 @@ namespace VDF.Core {
 				// Save before signaling completion — see the matching comments in StartSearch.
 				lock (checkpointLock)
 					DatabaseUtils.SaveDatabase();
-				isScanning = false;
-				ScanDone?.Invoke(this, new EventArgs());
 				Logger.Instance.Info(T("Log.ScanDone"));
+				EndScan();
+				ScanDone?.Invoke(this, new EventArgs());
 			}
 			catch (Exception ex) {
-				AbortScanOnError(ex);
+				AbortScan(ex);
 			}
 		}
 
 		/// <summary>
-		/// Terminates a scan whose task died on an exception. StartSearch/StartCompare are
-		/// async void, so anything escaping them lands on the UI thread's
+		/// Ends a scan that was stopped or whose task died on an exception. StartSearch/StartCompare
+		/// are async void, so anything escaping them lands on the UI thread's
 		/// SynchronizationContext instead of a caller's catch block: the app survived, but
 		/// isScanning stayed true, ScanDone/ScanAborted never fired and Stop had no task
 		/// left to cancel — the GUI sat on "Stopping all scan threads..." until the user
@@ -481,7 +523,7 @@ namespace VDF.Core {
 		/// user's good database file with an empty one. Hashing progress is already covered
 		/// by the post-hash save and the periodic checkpoints.
 		/// </summary>
-		void AbortScanOnError(Exception ex) {
+		void AbortScan(Exception ex) {
 			compareIsChainedToSearch = false;
 			if (ex is OperationCanceledException)
 				Logger.Instance.Info(T("Log.ScanAborted"));
@@ -489,7 +531,7 @@ namespace VDF.Core {
 				Logger.Instance.Error($"Scan aborted because of an unexpected error: {ex}");
 			SearchTimer.Stop();
 			ElapsedTimer.Stop();
-			isScanning = false;
+			EndScan();
 			ScanAborted?.Invoke(this, new EventArgs());
 		}
 
@@ -506,8 +548,6 @@ namespace VDF.Core {
 			if (Settings.NeedsAiComponents)
 				AI.AiComponents.EnsureReady();
 
-			CancelAllTasks();
-
 			ApplyDecodeSettings();
 			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 			DatabaseUtils.InvalidateDatabaseFolder();
@@ -519,8 +559,6 @@ namespace VDF.Core {
 
 			BuildPositionList();
 			NormalizeScanPaths();
-
-			isScanning = true;
 		}
 
 		void BuildPositionList() {
@@ -623,14 +661,10 @@ namespace VDF.Core {
 			ScanCrashJournal.Initialize(DatabaseUtils.GetDatabaseFolderPath());
 			QuarantineCrashSuspects();
 
-			CancelAllTasks();
-
 			Duplicates.Clear();
 			SearchTimer.Reset();
 			if (!ElapsedTimer.IsRunning)
 				ElapsedTimer.Reset();
-
-			isScanning = true;
 		}
 
 		/// <summary>
@@ -639,15 +673,7 @@ namespace VDF.Core {
 		/// </summary>
 		void ApplyDecodeSettings() {
 			FfmpegEngine.ApplyDecodeSettings(Settings);
-			ScanCrashJournal.Suspended = FfmpegEngine.DecodeWorkers != null;
-		}
-
-		void CancelAllTasks() {
-			if (!cancelationTokenSource.IsCancellationRequested)
-				cancelationTokenSource.Cancel();
-			cancelationTokenSource = new CancellationTokenSource();
-			pauseTokenSource = new PauseTokenSource();
-			isScanning = false;
+			ScanCrashJournal.Suspended = !FfmpegEngine.UseNativeBinding;
 		}
 
 		/// <summary>
@@ -660,6 +686,11 @@ namespace VDF.Core {
 		/// </summary>
 		void QuarantineCrashSuspects() {
 			List<ScanCrashJournal.Suspect> suspects = ScanCrashJournal.CollectLeftovers();
+			// Nothing decodes inside VDF in this run, so these files can do no harm. Most likely they
+			// never did: older versions left notes in this mode too, about whatever file they were
+			// reading when the computer lost power or VDF was killed.
+			if (ScanCrashJournal.Suspended)
+				return;
 			int flagged = ApplyCrashQuarantine(DatabaseUtils.Database, suspects,
 				entry => Logger.Instance.Warn(T("Log.CrashQuarantine", entry.Path)));
 			// The breadcrumbs are deleted on collection, so the flags they produced must hit
@@ -697,6 +728,30 @@ namespace VDF.Core {
 		internal static bool PartialVerifyDecodeBlocked(FileEntry source, FileEntry clip) =>
 			source.Flags.Has(EntryFlags.ThumbnailError) || clip.Flags.Has(EntryFlags.ThumbnailError);
 
+		/// <summary>
+		/// Whether scans leave this file alone because its frames could not be read before. A mark
+		/// from an older version (<see cref="EntryFlags.SamplingFailed"/>) does not count, as it may
+		/// be wrong, unless native decoding runs inside VDF: the file may be one that crashed it.
+		/// </summary>
+		internal static bool SkipsFailedSampling(FileEntry entry, bool alwaysRetryFailedSampling) =>
+			entry.Flags.Has(EntryFlags.ThumbnailError) && !alwaysRetryFailedSampling &&
+			(entry.Flags.Has(EntryFlags.SamplingFailed) || FfmpegEngine.UseNativeBinding);
+
+		/// <summary>
+		/// The file has all its frames, which settles whatever was held against it before. The marks
+		/// used to stay after a successful retry: the file was left out of every comparison, and
+		/// "Clean database" deleted it. A file that may have crashed VDF keeps its mark until it was
+		/// <paramref name="decoded"/> again without a crash.
+		/// </summary>
+		void ClearSamplingErrors(FileEntry entry, bool decoded) {
+			if (!decoded && FfmpegEngine.UseNativeBinding)
+				return;
+			entry.Flags.Set(EntryFlags.ThumbnailError | EntryFlags.MetadataError, false);
+			// Still needed while the samples for the next full second wait for their second try.
+			if (!FfmpegEngine.NeedsNextSecondSamples(entry, positionList, Settings.MaxSamplingDurationSeconds))
+				entry.Flags.Set(EntryFlags.SamplingFailed, false);
+		}
+
 		/// <summary>Flags every database entry named by a crash suspect; returns how many were flagged.</summary>
 		internal static int ApplyCrashQuarantine(IEnumerable<FileEntry> entries,
 			IReadOnlyList<ScanCrashJournal.Suspect> suspects, Action<FileEntry>? onQuarantined = null) {
@@ -718,7 +773,7 @@ namespace VDF.Core {
 					// Sampling, image and partial-verify crashes all poison frame decoding.
 					// ThumbnailError also blocks the partial-clip visual gate from decoding
 					// the file again (PartialVerifyDecodeBlocked, #863).
-					entry.Flags.Set(EntryFlags.ThumbnailError);
+					entry.MarkSamplingFailed();
 				flagged++;
 				onQuarantined?.Invoke(entry);
 			}
@@ -1078,7 +1133,7 @@ namespace VDF.Core {
 						bool skipEntry = false;
 						string? skipReason = null;
 						skipEntry |= entry.invalid;
-						if (!skipEntry && entry.Flags.Has(EntryFlags.ThumbnailError) && !Settings.AlwaysRetryFailedSampling) {
+						if (!skipEntry && SkipsFailedSampling(entry, Settings.AlwaysRetryFailedSampling)) {
 							skipEntry = true;
 							skipReason = "previous thumbnail sampling failed and retry is disabled";
 						}
@@ -1141,6 +1196,7 @@ namespace VDF.Core {
 								File.Exists(entry.Path))
 								hasAllInformation = false;
 							if (hasAllInformation) {
+								ClearSamplingErrors(entry, decoded: false);
 								// Thumbnails are cached but audio fingerprint might still be needed
 								if (!deferAudioFingerprints && NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling)) {
 									string cachedAudioPath = entry.Path;
@@ -1194,13 +1250,13 @@ namespace VDF.Core {
 							MediaInfo? info = null;
 							if (FfmpegEngine.DecodeWorkers != null) {
 								prefetchedSamples = FfmpegEngine.ProbeAndSampleInWorker(entry, positionList, Settings.MaxSamplingDurationSeconds,
-									aiEmbeddingPipeline, Settings.ExtendedFFToolsLogging, out bool workerCrashed);
+									aiEmbeddingPipeline, Settings.ExtendedFFToolsLogging, out bool workerCrashed, token);
 								if (workerCrashed && entry.mediaInfo == null) {
 									// Like a crash-journal quarantine (#861): skipped from now on unless
 									// "Always retry failed sampling".
 									Logger.Instance.Warn($"'{entry.Path}' crashed the native decoder; the file is excluded from this and future scans (unless 'Always retry failed sampling' is enabled).");
 									entry.invalid = true;
-									entry.Flags.Set(EntryFlags.ThumbnailError);
+									entry.MarkSamplingFailed();
 									CompleteEntry(entry, driveCounter);
 									return ValueTask.CompletedTask;
 								}
@@ -1216,13 +1272,17 @@ namespace VDF.Core {
 									ScanCrashJournal.End();
 								}
 							}
-							info ??= FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
+							bool probeTimedOut = false;
+							if (info == null)
+								info = FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging, out probeTimedOut, token);
 							// A video that was probed before stays usable when probing it again fails or
 							// crashes a worker.
 							info ??= entry.mediaInfo;
 							if (info == null) {
 								entry.invalid = true;
-								entry.Flags.Set(EntryFlags.MetadataError);
+								// The next scan probes it again either way.
+								if (!probeTimedOut)
+									entry.Flags.Set(EntryFlags.MetadataError);
 								CompleteEntry(entry, driveCounter);
 								return ValueTask.CompletedTask;
 							}
@@ -1233,22 +1293,23 @@ namespace VDF.Core {
 						// Crash breadcrumbs (#861) only around work that actually decodes: each
 						// Begin/End is a file write, and a warm rescan used to pay two per cached
 						// entry for samplers that returned without opening the file.
+						bool decodes;
 						if (entry.IsImage) {
-							bool decodesImage = entry.grayBytes.Count == 0 || aiEmbeddingPipeline?.WantsEmbedding(entry, 0) == true;
-							if (decodesImage)
+							decodes = entry.grayBytes.Count == 0 || aiEmbeddingPipeline?.WantsEmbedding(entry, 0) == true;
+							if (decodes)
 								ScanCrashJournal.Begin(ScanCrashJournal.PhaseImage, entry.Path);
 							try {
 								if (entry.grayBytes.Count == 0) {
-									if (!GetGrayBytesFromImage(entry, Settings.UseExifCreationDate, Settings.ExtendedFFToolsLogging, aiEmbeddingPipeline))
+									if (!GetGrayBytesFromImage(entry, Settings.UseExifCreationDate, Settings.ExtendedFFToolsLogging, aiEmbeddingPipeline, token))
 										entry.invalid = true;
 								}
 								else {
 									// Gray bytes cached from an earlier scan — backfill just the embedding.
-									TryQueueImageEmbeddingFrame(entry, aiEmbeddingPipeline, Settings.ExtendedFFToolsLogging);
+									TryQueueImageEmbeddingFrame(entry, aiEmbeddingPipeline, Settings.ExtendedFFToolsLogging, token);
 								}
 							}
 							finally {
-								if (decodesImage)
+								if (decodes)
 									ScanCrashJournal.End();
 							}
 						}
@@ -1256,21 +1317,23 @@ namespace VDF.Core {
 							string entryPath = entry.Path;
 							int totalSamples = positionList.Count;
 							string samplingLabel = T("Scan.Stage.SamplingFrames");
-							bool decodesVideo = FfmpegEngine.NeedsVideoSampling(entry, positionList, Settings.MaxSamplingDurationSeconds, aiEmbeddingPipeline);
-							if (decodesVideo)
+							decodes = FfmpegEngine.NeedsVideoSampling(entry, positionList, Settings.MaxSamplingDurationSeconds, aiEmbeddingPipeline);
+							if (decodes)
 								ScanCrashJournal.Begin(ScanCrashJournal.PhaseSampling, entryPath);
 							try {
 								if (!FfmpegEngine.GetGrayBytesFromVideo(entry, positionList, Settings.MaxSamplingDurationSeconds,
 										Settings.ExtendedFFToolsLogging,
 										onSampleComplete: (done) => ReportProgress(entryPath, samplingLabel, done, totalSamples),
-										embeddingSink: aiEmbeddingPipeline, openDecoder: probeDecoder, prefetched: prefetchedSamples))
+										embeddingSink: aiEmbeddingPipeline, openDecoder: probeDecoder, prefetched: prefetchedSamples, cancelToken: token))
 									entry.invalid = true;
 							}
 							finally {
-								if (decodesVideo)
+								if (decodes)
 									ScanCrashJournal.End();
 							}
 						}
+						if (!entry.invalid)
+							ClearSamplingErrors(entry, decodes);
 
 						// Audio fingerprint — videos only, only when enabled,
 						// skipped if already cached or flagged as having no audio track,
@@ -1301,7 +1364,7 @@ namespace VDF.Core {
 						// and log enough detail to identify the culprit.
 						Logger.Instance.Error($"Unhandled error processing '{entry.Path}': {ex}");
 						entry.invalid = true;
-						entry.Flags.Set(EntryFlags.ThumbnailError);
+						entry.MarkSamplingFailed();
 						CompleteEntry(entry, driveCounter);
 						return ValueTask.CompletedTask;
 					}
@@ -2803,17 +2866,21 @@ namespace VDF.Core {
 			var srcSampleTimes = clipTimes.Select(t => offsetSec + t).ToList();
 			var clipSampleTimes = clipTimes;
 
+			byte[]?[] srcFrames = Decode(source, srcSampleTimes), clipFrames = Decode(clip, clipSampleTimes);
+			return ScorePartialClipFrames(srcFrames, clipFrames, useP, threshold, out visualSim);
+
 			// Breadcrumbs around each decode: if the decoder takes the process down (#863),
 			// the next scan quarantines the file that was in flight instead of dying on it
 			// again. Same mechanism as the sampling phase (#861).
-			ScanCrashJournal.Begin(ScanCrashJournal.PhasePartialVerify, source.Path);
-			byte[]?[] srcFrames = FfmpegEngine.GetGrayFrames(source.Path, srcSampleTimes, Settings.ExtendedFFToolsLogging);
-			ScanCrashJournal.End();
-			ScanCrashJournal.Begin(ScanCrashJournal.PhasePartialVerify, clip.Path);
-			byte[]?[] clipFrames = FfmpegEngine.GetGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging);
-			ScanCrashJournal.End();
-
-			return ScorePartialClipFrames(srcFrames, clipFrames, useP, threshold, out visualSim);
+			byte[]?[] Decode(FileEntry file, List<double> times) {
+				ScanCrashJournal.Begin(ScanCrashJournal.PhasePartialVerify, file.Path);
+				try {
+					return FfmpegEngine.GetGrayFrames(file.Path, times, Settings.ExtendedFFToolsLogging, cancelationTokenSource.Token);
+				}
+				finally {
+					ScanCrashJournal.End();
+				}
+			}
 		}
 
 		/// <summary>
@@ -3434,7 +3501,7 @@ namespace VDF.Core {
 		/// sink still needs it. Failures are non-fatal: the image just stays without an
 		/// embedding and the AI pass abstains for it.
 		/// </summary>
-		static void TryQueueImageEmbeddingFrame(FileEntry imageFile, AI.IEmbeddingFrameSink? embeddingSink, bool extendedLogging) {
+		static void TryQueueImageEmbeddingFrame(FileEntry imageFile, AI.IEmbeddingFrameSink? embeddingSink, bool extendedLogging, CancellationToken cancelToken) {
 			if (embeddingSink?.WantsEmbedding(imageFile, 0) != true)
 				return;
 			byte[]? rgb = FfmpegEngine.GetThumbnail(new FfmpegSettings {
@@ -3442,12 +3509,12 @@ namespace VDF.Core {
 				Position = TimeSpan.Zero,
 				Rgb224 = true,
 				SoftwareDecodeOnly = true,
-			}, extendedLogging);
+			}, extendedLogging, out _, cancelToken);
 			if (rgb != null)
 				embeddingSink.SubmitFrame(imageFile, 0, rgb);
 		}
 
-		static bool GetGrayBytesFromImage(FileEntry imageFile, bool useExifIfAvailable, bool extendedLogging, AI.IEmbeddingFrameSink? embeddingSink = null) {
+		static bool GetGrayBytesFromImage(FileEntry imageFile, bool useExifIfAvailable, bool extendedLogging, AI.IEmbeddingFrameSink? embeddingSink = null, CancellationToken cancelToken = default) {
 			try {
 				// Decode through FFmpeg — the same pipeline videos use — so image and video
 				// gray bytes share identical grayscale conversion and scaling.
@@ -3457,14 +3524,20 @@ namespace VDF.Core {
 				// exactly like on the two-call path.
 				byte[]? pendingRgb = null;
 				bool rgbFromCombinedCall = false;
+				bool timedOut = false;
 				int width, height;
-				if (!FfmpegEngine.TryGetImageInfoAndGrayBytes(imageFile.Path, out grayBytes, out width, out height, extendedLogging)) {
+				if (!FfmpegEngine.TryGetImageInfoAndGrayBytes(imageFile.Path, out grayBytes, out width, out height, extendedLogging, cancelToken)) {
 					// CLI fallback. Read dimensions straight from the file header first: some
 					// PNGs trip FFprobe's demuxer with a bogus "chunk too big" error (#805),
 					// and the header carries the dimensions without decoding. Only fall back
 					// to FFprobe when the header reader doesn't recognise the format.
 					if (!ImageHeader.TryGetDimensions(imageFile.Path, out width, out height)) {
-						MediaInfo? info = FFProbeEngine.GetMediaInfo(imageFile.Path, extendedLogging);
+						MediaInfo? info = FFProbeEngine.GetMediaInfo(imageFile.Path, extendedLogging, out timedOut, cancelToken);
+						if (timedOut) {
+							// Going on would store the image without its dimensions for good.
+							imageFile.MarkSamplingFailed(timedOut);
+							return false;
+						}
 						// Largest stream, not the first: tiled HEIFs expose dozens of streams
 						// (grid tiles, previews, aux maps) and the first is a single tile,
 						// whose aspect ratio has nothing to do with the photo's (#869).
@@ -3476,7 +3549,7 @@ namespace VDF.Core {
 					if (embeddingSink?.WantsEmbedding(imageFile, 0) == true &&
 						string.IsNullOrWhiteSpace(FfmpegEngine.CustomFFArguments)) {
 						// Embedding wanted too: fetch gray + RGB in one decode instead of two.
-						(grayBytes, pendingRgb) = FfmpegEngine.GetGrayAndRgb224Cli(imageFile.Path, TimeSpan.Zero, softwareDecodeOnly: true, extendedLogging);
+						(grayBytes, pendingRgb) = FfmpegEngine.GetGrayAndRgb224Cli(imageFile.Path, TimeSpan.Zero, softwareDecodeOnly: true, extendedLogging, out timedOut, cancelToken);
 						rgbFromCombinedCall = true;
 					}
 					else {
@@ -3485,12 +3558,12 @@ namespace VDF.Core {
 							Position = TimeSpan.Zero,
 							GrayScale = 1,
 							SoftwareDecodeOnly = true,
-						}, extendedLogging);
+						}, extendedLogging, out timedOut, cancelToken);
 					}
 				}
 
 				if (grayBytes == null) {
-					imageFile.Flags.Set(EntryFlags.ThumbnailError);
+					imageFile.MarkSamplingFailed(timedOut);
 					return false;
 				}
 
@@ -3510,7 +3583,7 @@ namespace VDF.Core {
 						string ext = Path.GetExtension(imageFile.Path);
 						if (ext.Equals(".heic", StringComparison.OrdinalIgnoreCase) ||
 							ext.Equals(".heif", StringComparison.OrdinalIgnoreCase)) {
-							var creationTime = FFProbeEngine.GetCreationTime(imageFile.Path);
+							var creationTime = FFProbeEngine.GetCreationTime(imageFile.Path, cancelToken);
 							if (creationTime.HasValue)
 								imageFile.DateCreated = creationTime.Value;
 						}
@@ -3532,14 +3605,14 @@ namespace VDF.Core {
 						embeddingSink.SubmitFrame(imageFile, 0, pendingRgb);
 				}
 				else {
-					TryQueueImageEmbeddingFrame(imageFile, embeddingSink, extendedLogging);
+					TryQueueImageEmbeddingFrame(imageFile, embeddingSink, extendedLogging, cancelToken);
 				}
 				return true;
 			}
-			catch (Exception ex) {
+			catch (Exception ex) when (ex is not OperationCanceledException) {
 				Logger.Instance.Error(
 					$"Exception, file: {imageFile.Path}, reason: {ex.Message}, stacktrace {ex.StackTrace}");
-				imageFile.Flags.Set(EntryFlags.ThumbnailError);
+				imageFile.MarkSamplingFailed();
 				return false;
 			}
 		}
@@ -3593,16 +3666,18 @@ namespace VDF.Core {
 		}
 
 		public void Pause() {
-			if (!isScanning || pauseTokenSource.IsPaused) return;
-			Logger.Instance.Info("Scan paused by user");
-			ElapsedTimer.Stop();
-			SearchTimer.Stop();
-			pauseTokenSource.IsPaused = true;
-			// Safe suspend point: flush completed work off the caller's (UI) thread so closing
-			// the app while paused loses nothing. Files that were mid-processing when the pause
-			// hit finish first (workers park at WaitWhilePaused between files) and land in the
-			// next checkpoint or the final save.
-			Task.Run(FlushDatabase);
+			lock (scanLock) {
+				if (!isScanning || cancelationTokenSource.IsCancellationRequested || pauseTokenSource.IsPaused) return;
+				Logger.Instance.Info("Scan paused by user");
+				ElapsedTimer.Stop();
+				SearchTimer.Stop();
+				pauseTokenSource.IsPaused = true;
+				// Safe suspend point: flush completed work off the caller's (UI) thread so closing
+				// the app while paused loses nothing. Files that were mid-processing when the pause
+				// hit finish first (workers park at WaitWhilePaused between files) and land in the
+				// next checkpoint or the final save.
+				pauseFlush = Task.Run(FlushDatabase);
+			}
 		}
 
 		public void Resume() {
@@ -3613,21 +3688,30 @@ namespace VDF.Core {
 			pauseTokenSource.IsPaused = false;
 		}
 
+		/// <summary>
+		/// Asks the running scan to stop. It raises <see cref="ScanAborted"/> once it has ended and
+		/// saved its work; only then can the next scan start.
+		/// </summary>
 		public void Stop() {
-			Logger.Instance.Info("Scan stopped by user");
-			if (isScanning)
-				cancelationTokenSource.Cancel();
-			// Cancel before resuming: workers parked in WaitWhilePaused observe the
-			// cancelled token and throw instead of waking up and fully processing one
-			// more file each (with a dead token that would poison its results).
-			if (pauseTokenSource.IsPaused)
-				Resume();
-			else
+			bool running;
+			CancellationTokenSource cancel;
+			PauseTokenSource pause;
+			lock (scanLock)
+				(running, cancel, pause) = (isScanning, cancelationTokenSource, pauseTokenSource);
+			if (!running) {
 				// No scan task is alive to observe the cancellation, so nothing would ever
 				// raise ScanAborted. A frontend that still believes a scan is running (its
 				// Stop was clickable) would otherwise wait on its busy overlay forever (#821)
 				// — tell it the scan is over so it can reset.
 				ScanAborted?.Invoke(this, new EventArgs());
+				return;
+			}
+			Logger.Instance.Info("Scan stopped by user");
+			// Cancel before resuming: workers parked in WaitWhilePaused observe the
+			// cancelled token and throw instead of waking up and fully processing one
+			// more file each (with a dead token that would poison its results).
+			cancel.Cancel();
+			pause.IsPaused = false;
 		}
 	}
 }

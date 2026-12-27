@@ -721,6 +721,7 @@
 	"Scan.Pause": "إيقاف مؤقت",
 	"Scan.Resume": "استئناف",
 	"Scan.Stop": "إيقاف",
+	"Scan.Stopping": "جارٍ الإيقاف...",
 	"Scan.PauseNote": "يحتفظ الإيقاف المؤقت بتقدمك.",
 	"Setup.Drop.Bold": "أفلت المجلدات هنا",
 	"Setup.Drop.Text": "لتضمينها — اضغط مع الاستمرار على Alt للاستبعاد · أو",

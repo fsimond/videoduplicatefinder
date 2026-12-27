@@ -296,8 +296,18 @@ namespace VDF.GUI.ViewModels {
 		string _ScanStageText = string.Empty;
 		/// <summary>Localizable-free stage chip text, e.g. "Scanning files 27/819".</summary>
 		public string ScanStageText {
-			get => _ScanStageText;
+			get => IsStopping ? App.Lang["Scan.Stopping"] : _ScanStageText;
 			set => this.RaiseAndSetIfChanged(ref _ScanStageText, value);
+		}
+		bool _IsStopping;
+		/// <summary>Stop was pressed, but the scan has not ended yet: it still saves what it has done.</summary>
+		public bool IsStopping {
+			get => _IsStopping;
+			set {
+				if (value == _IsStopping) return;
+				this.RaiseAndSetIfChanged(ref _IsStopping, value);
+				this.RaisePropertyChanged(nameof(ScanStageText));
+			}
 		}
 		string _ScanCurrentFile = string.Empty;
 		public string ScanCurrentFile {

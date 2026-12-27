@@ -33,7 +33,7 @@ public class ClearCachedMediaDataTests {
 		entry.Path = @"D:\media\clip.mp4";
 		entry.grayBytes[0.25] = new byte[] { 1, 2 };
 		entry.PHashes[0.25] = 42UL;
-		entry.Flags.Set(EntryFlags.ThumbnailError | EntryFlags.MetadataError | EntryFlags.TooDark |
+		entry.Flags.Set(EntryFlags.ThumbnailError | EntryFlags.SamplingFailed | EntryFlags.MetadataError | EntryFlags.TooDark |
 			EntryFlags.NoAudioTrack | EntryFlags.AudioFingerprintError | EntryFlags.SilentAudioTrack);
 		return entry;
 	}
@@ -48,6 +48,7 @@ public class ClearCachedMediaDataTests {
 		Assert.Empty(entry.PHashes);
 		Assert.Null(entry.AudioFingerprint);
 		Assert.False(entry.HasThubmanilError);
+		Assert.False(entry.Flags.Has(EntryFlags.SamplingFailed));
 		Assert.False(entry.HasMetadataError);
 		Assert.False(entry.IsTooDark);
 		Assert.False(entry.Flags.Any(EntryFlags.NoAudioTrack | EntryFlags.AudioFingerprintError | EntryFlags.SilentAudioTrack));

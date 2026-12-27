@@ -30,9 +30,12 @@ namespace VDF.Core.FFTools {
 				return _FFprobePath;
 			}
 		}
-		const int TimeoutDuration = 15_000; //15 seconds
 
-		public static MediaInfo? GetMediaInfo(string file, bool extendedLogging) {
+		public static MediaInfo? GetMediaInfo(string file, bool extendedLogging) => GetMediaInfo(file, extendedLogging, out _);
+
+		/// <param name="timedOut">FFprobe ran out of time, which says nothing about the file (<see cref="FFToolsUtils.RunOnFile"/>).</param>
+		internal static MediaInfo? GetMediaInfo(string file, bool extendedLogging, out bool timedOut, CancellationToken cancelToken = default) {
+			timedOut = false;
 			var psi = NewProbe();
 			psi.ArgumentList.Add("-hide_banner");
 			psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add((extendedLogging ? "error" : "quiet"));
@@ -48,7 +51,7 @@ namespace VDF.Core.FFTools {
 				// Bounded read + wait of both pipes (#865), see FFToolsUtils.RunCaptured: the
 				// timeout used to sit behind a synchronous CopyTo that a wedged ffprobe (dead
 				// network share, sleeping drive) never let return.
-				var output = FFToolsUtils.RunCaptured(psi, TimeoutDuration, "FFprobe", file);
+				var output = FFToolsUtils.RunOnFile(psi, "FFprobe", file, cancelToken);
 				if (extendedLogging) {
 					// "Referenced QT chapter track not found" is a benign QuickTime quirk emitted
 					// by ffprobe at error level. The video stream is fine; the message just floods
@@ -61,9 +64,10 @@ namespace VDF.Core.FFTools {
 
 				mediaInfo = FFProbeJsonReader.Read(output.Stdout, file);
 			}
-			catch (Exception e) {
+			catch (Exception e) when (e is not OperationCanceledException) {
 				errOut += $"{Environment.NewLine}{e.Message}";
 				mediaInfo = null;
+				timedOut = e is TimeoutException;
 			}
 			if (mediaInfo == null || errOut.Length > 0) {
 				string message = $"{((mediaInfo == null) ? "Failed to retrieve" : "Problems while retrieving")} media info from: {file}";
@@ -90,7 +94,7 @@ namespace VDF.Core.FFTools {
 
 			try {
 				// Bounded read + wait (#865), see FFToolsUtils.RunCaptured.
-				var output = FFToolsUtils.RunCaptured(psi, TimeoutDuration, "FFprobe", file);
+				var output = FFToolsUtils.RunOnFile(psi, "FFprobe", file, CancellationToken.None);
 				return output.ExitCode == 0 ? output.Stdout : null;
 			}
 			catch (Exception e) {
@@ -111,7 +115,7 @@ namespace VDF.Core.FFTools {
 		/// images, whose EXIF date is lost when FFmpeg transcodes them to JPEG for hashing and
 		/// thumbnails. Returns <c>null</c> when the tag is absent, empty or unparseable.
 		/// </summary>
-		public static DateTime? GetCreationTime(string file) {
+		public static DateTime? GetCreationTime(string file, CancellationToken cancelToken = default) {
 			var psi = NewProbe();
 			psi.ArgumentList.Add("-hide_banner");
 			psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("quiet");
@@ -121,7 +125,7 @@ namespace VDF.Core.FFTools {
 
 			try {
 				// Bounded read + wait (#865), see FFToolsUtils.RunCaptured.
-				var run = FFToolsUtils.RunCaptured(psi, TimeoutDuration, "FFprobe", file);
+				var run = FFToolsUtils.RunOnFile(psi, "FFprobe", file, cancelToken);
 				if (run.ExitCode != 0)
 					return null;
 
@@ -134,7 +138,7 @@ namespace VDF.Core.FFTools {
 						DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed))
 					return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
 			}
-			catch (Exception e) {
+			catch (Exception e) when (e is not OperationCanceledException) {
 				Logger.Instance.Warn($"Failed reading creation_time from '{file}': {e.Message}");
 			}
 			return null;

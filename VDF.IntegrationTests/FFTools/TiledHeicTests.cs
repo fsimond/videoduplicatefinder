@@ -77,7 +77,7 @@ public class TiledHeicTests {
 		FfmpegEngine.CustomFFArguments = string.Empty;
 
 		(byte[]? gray, byte[]? rgb) = FfmpegEngine.GetGrayAndRgb224Cli(
-			TiledHeicPath!, TimeSpan.Zero, softwareDecodeOnly: true, extendedLogging: true);
+			TiledHeicPath!, TimeSpan.Zero, softwareDecodeOnly: true, extendedLogging: true, out _);
 
 		Assert.NotNull(gray);
 		Assert.Equal(32 * 32, gray!.Length);

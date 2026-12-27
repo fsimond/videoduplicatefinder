@@ -42,6 +42,23 @@ public class PauseTokenSourceTests {
 		Assert.False(await worker);
 	}
 
+	// Stop cancels and then lifts the pause. A worker that wakes up from the latter must not take
+	// it for a Resume and go on with its file.
+	[Fact]
+	public async Task TryWait_CanceledAndResumedAtOnce_ReturnsFalse() {
+		for (int round = 0; round < 20; round++) {
+			var pts = new PauseTokenSource { IsPaused = true };
+			using var cts = new CancellationTokenSource();
+			var workers = Enumerable.Range(0, 4).Select(_ => Task.Run(() => pts.TryWaitWhilePaused(cts.Token))).ToArray();
+			Thread.Sleep(5);
+
+			cts.Cancel();
+			pts.IsPaused = false;
+
+			Assert.DoesNotContain(true, await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(10)));
+		}
+	}
+
 	[Fact]
 	public async Task TryWait_ResumedWhilePaused_ReturnsTrue() {
 		var pts = new PauseTokenSource { IsPaused = true };

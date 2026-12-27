@@ -116,7 +116,7 @@ public class AiFrameExtractionTests {
 		TimeSpan position = kind == "video" ? TimeSpan.FromSeconds(1) : TimeSpan.Zero;
 		bool softwareOnly = kind != "video";
 
-		(byte[]? gray, byte[]? rgb) = FfmpegEngine.GetGrayAndRgb224Cli(file!, position, softwareOnly, extendedLogging: false);
+		(byte[]? gray, byte[]? rgb) = FfmpegEngine.GetGrayAndRgb224Cli(file!, position, softwareOnly, extendedLogging: false, out _);
 
 		Assert.NotNull(gray);
 		Assert.NotNull(rgb);

@@ -184,9 +184,24 @@ namespace VDF.Core {
 			grayBytes.Clear();
 			PHashes.Clear();
 			AudioFingerprint = null;
-			Flags.Set(EntryFlags.ThumbnailError | EntryFlags.MetadataError | EntryFlags.TooDark |
+			Flags.Set(EntryFlags.ThumbnailError | EntryFlags.SamplingFailed | EntryFlags.MetadataError | EntryFlags.TooDark |
 				EntryFlags.NoAudioTrack | EntryFlags.AudioFingerprintError | EntryFlags.SilentAudioTrack, false);
 			invalid = true;
+		}
+
+		/// <summary>
+		/// The file's frames could not be read. Scans skip it from now on, unless FFmpeg only ran out
+		/// of time (<paramref name="timedOut"/>): then it sits out this scan and the next one tries
+		/// again. Out of time in two scans in a row counts as a failure too, or a file FFmpeg hangs
+		/// on would hold up every scan. See <see cref="EntryFlags.SamplingFailed"/>.
+		/// </summary>
+		internal void MarkSamplingFailed(bool timedOut = false) {
+			bool tryAgain = timedOut && !Flags.Any(EntryFlags.SamplingFailed | EntryFlags.ThumbnailError);
+			Flags.Set(tryAgain ? EntryFlags.SamplingFailed : EntryFlags.SamplingFailed | EntryFlags.ThumbnailError);
+			if (timedOut)
+				Logger.Instance.Warn(tryAgain ?
+					$"FFmpeg ran out of time on '{Path}'. The file is left out of this scan, the next scan tries it again." :
+					$"FFmpeg ran out of time on '{Path}' again. The file is excluded from this and future scans (unless 'Always retry failed sampling' is enabled).");
 		}
 
 		internal void ResetVideoSamples(VideoSamplingMode mode) {

@@ -265,8 +265,11 @@ namespace VDF.Core.FFTools.DecodeWorker {
 			};
 			config.Apply();
 			// Native first, the FFmpeg process as fallback — the full GetThumbnail chain.
-			byte[]? bytes = FfmpegEngine.GetThumbnail(settings, config.ExtendedLogging);
-			WriteResult(writer, writeLock, w => WriteBytes(w, bytes));
+			byte[]? bytes = FfmpegEngine.GetThumbnail(settings, config.ExtendedLogging, out bool timedOut);
+			WriteResult(writer, writeLock, w => {
+				w.Write(timedOut);
+				WriteBytes(w, bytes);
+			});
 		}
 
 		static void HandleImage(BinaryReader reader, BinaryWriter writer, object writeLock) {

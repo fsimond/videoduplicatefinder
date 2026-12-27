@@ -81,14 +81,16 @@ namespace VDF.CLI.Commands {
 
 			engine.BuildingHashesDone += OnDone;
 			engine.ScanAborted += OnAborted;
-			ct.Register(() => { engine.Stop(); tcs.TrySetCanceled(); });
 
 			// searchAndCompare:false — the CLI drives comparison as a separate awaitable step
 			// (RunCompareAsync). Letting StartSearch auto-chain into StartCompare would run the
 			// comparison twice, and the two concurrent SaveDatabase calls crash on the temp
 			// database file (#803).
+			ct.ThrowIfCancellationRequested();
 			engine.StartSearch(searchAndCompare: false, compareFollows: compareFollows);
-			await tcs.Task;
+			// ScanAborted ends the wait: by then the finished files are saved.
+			using (ct.Register(engine.Stop))
+				await tcs.Task;
 
 			engine.BuildingHashesDone -= OnDone;
 			engine.ScanAborted -= OnAborted;
@@ -103,10 +105,11 @@ namespace VDF.CLI.Commands {
 
 			engine.ScanDone += OnDone;
 			engine.ScanAborted += OnAborted;
-			ct.Register(() => { engine.Stop(); tcs.TrySetCanceled(); });
 
+			ct.ThrowIfCancellationRequested();
 			engine.StartCompare();
-			await tcs.Task;
+			using (ct.Register(engine.Stop))
+				await tcs.Task;
 
 			engine.ScanDone -= OnDone;
 			engine.ScanAborted -= OnAborted;

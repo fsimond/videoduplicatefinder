@@ -26,8 +26,10 @@ namespace VDF.Core.FFTools {
 		// scan — dropping them to Idle keeps foreground apps responsive while an unattended
 		// scan still runs at full speed (Idle only cedes under contention). Best-effort: a
 		// fast child may already have exited, which throws; ignore.
-		internal static void LowerChildPriority(Process process) {
-			try { process.PriorityClass = ProcessPriorityClass.Idle; } catch { }
+		internal static void LowerChildPriority(Process process) => SetChildPriority(process, ProcessPriorityClass.Idle);
+
+		static void SetChildPriority(Process process, ProcessPriorityClass priority) {
+			try { process.PriorityClass = priority; } catch { }
 		}
 
 		/// <summary>
@@ -49,7 +51,8 @@ namespace VDF.Core.FFTools {
 		/// Starts <paramref name="psi"/> at Idle priority, reads all of its stdout and stderr and
 		/// waits for it to exit, each bounded by <paramref name="timeoutMs"/>. Kills the child and
 		/// throws <see cref="TimeoutException"/> naming <paramref name="toolName"/> and
-		/// <paramref name="file"/> when it overruns.
+		/// <paramref name="file"/> when it overruns, or <see cref="OperationCanceledException"/>
+		/// when <paramref name="cancelToken"/> fires.
 		/// </summary>
 		/// <remarks>
 		/// The bounded read is the whole point. Reading a pipe synchronously
@@ -62,20 +65,26 @@ namespace VDF.Core.FFTools {
 		/// can fill up and stall the child, and no thread-pool copy is left behind to fault after
 		/// the kill, which the async copies before it needed an observer for.
 		/// </remarks>
-		internal static ToolOutput RunCaptured(ProcessStartInfo psi, int timeoutMs, string toolName, string file) {
+		internal static ToolOutput RunCaptured(ProcessStartInfo psi, int timeoutMs, string toolName, string file,
+			ProcessPriorityClass priority = ProcessPriorityClass.Idle, CancellationToken cancelToken = default) {
+			cancelToken.ThrowIfCancellationRequested();
 			psi.UseShellExecute = false;
 			psi.RedirectStandardOutput = true;
 			psi.RedirectStandardError = true;
 			DieWithVdf(psi);
 			TimeSpan timeout = TimeSpan.FromMilliseconds(timeoutMs);
 			using Process process = Process.Start(psi) ?? throw new InvalidOperationException($"{toolName} did not start.");
-			LowerChildPriority(process);
+			SetChildPriority(process, priority);
+			// Killing the child closes both pipes, which ends the read below at once.
+			using var stop = cancelToken.Register(() => { try { process.Kill(); } catch { } });
 			byte[] stdout, stderr;
 			try {
 				(stdout, stderr) = process.ReadAllBytes(timeout);
 			}
 			catch (Exception e) {
-				try { process.Kill(); } catch { }
+				// Wait for the end too: a second run may write to the same output file.
+				try { process.Kill(); process.WaitForExit(2000); } catch { }
+				cancelToken.ThrowIfCancellationRequested();
 				if (e is TimeoutException)
 					throw new TimeoutException($"{toolName} timed out on file: {file}");
 				throw;
@@ -83,9 +92,30 @@ namespace VDF.Core.FFTools {
 			// Both pipes are at EOF, so the child is done writing; anything but a prompt exit now
 			// means it is wedged on teardown.
 			ProcessExitStatus status = process.SafeHandle.WaitForExitOrKillOnTimeout(timeout);
+			cancelToken.ThrowIfCancellationRequested();
 			if (status.Canceled)
 				throw new TimeoutException($"{toolName} did not exit after closing its output: {file}");
 			return new ToolOutput(stdout, Encoding.UTF8.GetString(stderr), status.ExitCode);
+		}
+
+		/// <summary>Time limits of the two runs <see cref="RunOnFile"/> gives a file. Only tests change them.</summary>
+		internal static int FileRunTimeoutMs = 15_000, FileRetryTimeoutMs = 30_000;
+
+		/// <summary>
+		/// <see cref="RunCaptured"/> for a tool that reads a media file. Running out of time says
+		/// little about the file: while other programs use the whole processor, a child at Idle
+		/// priority gets almost nothing of it (a frame took 8 s instead of 0.3 s), and readable
+		/// files were marked as failed. So the file gets a second run, at normal priority. Throws
+		/// <see cref="TimeoutException"/> when that is not enough either.
+		/// </summary>
+		internal static ToolOutput RunOnFile(ProcessStartInfo psi, string toolName, string file, CancellationToken cancelToken) {
+			try {
+				return RunCaptured(psi, FileRunTimeoutMs, toolName, file, cancelToken: cancelToken);
+			}
+			catch (TimeoutException) {
+				Logger.Instance.Info($"{toolName} did not finish in time, trying once more at normal priority: {file}");
+			}
+			return RunCaptured(psi, FileRetryTimeoutMs, toolName, file, ProcessPriorityClass.Normal, cancelToken);
 		}
 
 		/// <summary>

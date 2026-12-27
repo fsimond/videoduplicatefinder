@@ -30,4 +30,6 @@ root.Subcommands.Add(ScanCommand.Build());
 root.Subcommands.Add(CompareCommand.Build());
 root.Subcommands.Add(MarkCommand.Build());
 root.Subcommands.Add(DatabaseCommand.Build());
-return await root.Parse(args).InvokeAsync();
+// After Ctrl+C a scan saves the files it has finished, which takes longer than the default 2 s
+// with a large database.
+return await root.Parse(args).InvokeAsync(new InvocationConfiguration { ProcessTerminationTimeout = TimeSpan.FromSeconds(30) });

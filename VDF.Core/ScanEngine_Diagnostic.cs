@@ -137,7 +137,7 @@ namespace VDF.Core {
 						sb.AppendLine($"{labels[i]}: WARNING — this file was manually excluded in a previous session and is skipped by scans.");
 						scanInclusionIssues.Add($"File {labels[i]} was manually excluded from scans. Clean or clear the database to undo this.");
 					}
-					if (dbEntry.Flags.Has(EntryFlags.ThumbnailError) && !Settings.AlwaysRetryFailedSampling) {
+					if (SkipsFailedSampling(dbEntry, Settings.AlwaysRetryFailedSampling)) {
 						sb.AppendLine($"{labels[i]}: WARNING — thumbnail sampling failed for this file in a previous scan and retry is disabled ('Always retry failed sampling').");
 						scanInclusionIssues.Add($"File {labels[i]} previously failed sampling and is skipped. Enable 'Always retry failed sampling' and rescan.");
 					}

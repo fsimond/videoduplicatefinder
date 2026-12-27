@@ -65,7 +65,7 @@ namespace VDF.Core {
 		void BackfillTrackLanguages() =>
 			BackfillTrackLanguages(
 				FindDatabaseEntry,
-				path => FFProbeEngine.GetMediaInfo(path, Settings.ExtendedFFToolsLogging),
+				path => FFProbeEngine.GetMediaInfo(path, Settings.ExtendedFFToolsLogging, out _, cancelationTokenSource.Token),
 				cancelationTokenSource.Token);
 
 		/// <summary>

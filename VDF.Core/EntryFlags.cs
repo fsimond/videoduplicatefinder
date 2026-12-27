@@ -30,6 +30,15 @@ namespace VDF.Core {
 		SilentAudioTrack = 128,      // File has audio but it's silent; fingerprint is all zeros and unusable
 		ReparsePoint = 256,          // File has FILE_ATTRIBUTE_REPARSE_POINT (symlink, junction, cloud placeholder)
 		ReparsePointChecked = 512,   // ReparsePoint has been populated; entries from older databases lack it
+		/// <summary>
+		/// The last scan could not read the file's frames. On its own: FFmpeg ran out of time, which
+		/// says nothing about the file, so the next scan tries again. With <see cref="ThumbnailError"/>:
+		/// the file itself failed, and scans skip it from now on. ThumbnailError alone comes from an
+		/// older version, which also set it when FFmpeg ran out of time and kept it after a
+		/// successful retry: the file gets one more try. The highest usable bit, far from the ones
+		/// upstream adds next.
+		/// </summary>
+		SamplingFailed = 1 << 30,
 
 		AllErrors = ThumbnailError | MetadataError | TooDark
 	}
