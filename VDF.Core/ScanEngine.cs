@@ -157,10 +157,19 @@ namespace VDF.Core {
 			excludedReasonCounts.Clear();
 			excludedReasonLoggedCounts.Clear();
 		}
-		// ParallelOptions.MaxDegreeOfParallelism rejects 0 but accepts -1 (unlimited).
-		// Only 0 needs correcting — clamping with Math.Max(1, ...) turned the -1 default
-		// into single-threaded execution.
-		int ParallelDegree => Settings.MaxDegreeOfParallelism == 0 ? -1 : Settings.MaxDegreeOfParallelism;
+		/// <summary>
+		/// Worker count for the phases that read media outside the per-drive gathering loop.
+		/// The setting's -1 means "all CPU cores" (its tooltip, and the budget
+		/// <see cref="DriveScanPlanner.AssignParallelism"/> gives gathering). Passed through as is,
+		/// it is ParallelOptions' "unlimited": the partial-clip visual gate's workers block on
+		/// FFmpeg, so the thread pool kept adding workers until hundreds of FFmpeg processes
+		/// read from a network share at once and nearly all of them timed out. ParallelOptions
+		/// rejects 0, which maps the same way.
+		/// </summary>
+		internal static int ResolveMediaReadParallelism(int configured, int processorCount) =>
+			configured <= 0 ? Math.Max(1, processorCount) : configured;
+
+		internal int ParallelDegree => ResolveMediaReadParallelism(Settings.MaxDegreeOfParallelism, Environment.ProcessorCount);
 
 		/// <summary>
 		/// Resolves the worker count for the CPU-bound matching phases, independent of
@@ -1045,7 +1054,7 @@ namespace VDF.Core {
 			try {
 				// per-file analysis reports its own sub-stages
 				InitProgress(DatabaseUtils.Database.Count, "");
-				VideoSamplingMode samplingMode = Settings.FastAnalysisDecode ? VideoSamplingMode.FastDecodeV2 : VideoSamplingMode.FullDecodeV2;
+				VideoSamplingMode samplingMode = Settings.FastAnalysisDecode ? VideoSamplingMode.FastDecodeV3 : VideoSamplingMode.FullDecodeV3;
 				// Only in-scope entries count toward a drive's done/total — out-of-scope ones
 				// are skipped in microseconds and would otherwise dilute the drive bars.
 				bool CountsTowardDriveProgress(FileEntry entry) =>
@@ -2196,6 +2205,10 @@ namespace VDF.Core {
 			float simThreshold = (float)Settings.PartialClipSimilarityThreshold;
 			InitProgress(videos.Count - 1, T("Scan.Stage.PartialCompare"));
 
+			// Pairs just below the threshold may only be cut between two fingerprint blocks (#935).
+			var nearMisses = new ConcurrentBag<(int sourceIdx, int clipIdx)>();
+			float nearMissThreshold = Math.Min(simThreshold, PartialClipNearMissSimilarity);
+
 			(var matches, long pairsChecked) = CollectPartialMatchCandidates(videos,
 				pairPrefilter: (i, j) => {
 					if (existingGroups.ContainsKey(j))
@@ -2206,9 +2219,16 @@ namespace VDF.Core {
 					return videos[j].AudioFingerprint!.Length < videos[i].AudioFingerprint!.Length;
 				},
 				tryMatchPair: (i, j) => {
-					var (sim, offsetSec) = SlidingWindowCompare(videos[j].AudioFingerprint!, videos[i].AudioFingerprint!, simThreshold);
-					return sim >= simThreshold ? (sim, offsetSec) : null;
+					var (sim, offsetSec) = SlidingWindowCompare(videos[j].AudioFingerprint!, videos[i].AudioFingerprint!, nearMissThreshold);
+					if (sim >= simThreshold)
+						return (sim, offsetSec);
+					if (sim >= nearMissThreshold)
+						nearMisses.Add((i, j));
+					return null;
 				});
+
+			foreach (var match in RecheckNearMisses(videos, nearMisses, simThreshold))
+				matches.Add(match);
 
 			// --- Sequential phase: build groups from matches (preserving longest-source-first order) ---
 			// A clip is kept with its first (longest) matching source. Sources whose only
@@ -2227,10 +2247,86 @@ namespace VDF.Core {
 
 			EmitPartialClipAssignments(videos, assignments, existingGroups, DuplicateFlags.PartialClip,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
-					$"[Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)"));
+					$"[Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec:0.###}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)"));
 
 			Logger.Instance.Info($"Partial clip detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
 			return coReadStore;
+		}
+
+		/// <summary>
+		/// Lowest audio similarity worth a second, sub-second look. An excerpt cut between two
+		/// one-second fingerprint blocks scores 70-80% instead of 90% and more, while unrelated audio
+		/// scores 55% on average and reached 70% in 2 of 8,352 measured pairs (#935).
+		/// </summary>
+		internal const float PartialClipNearMissSimilarity = 0.7f;
+
+		/// <summary>Reads a clip's audio again for the near-miss check; replaceable so tests run without FFmpeg.</summary>
+		internal Func<FileEntry, CancellationToken, uint[][]?> extractShiftedFingerprints = static (entry, ct) =>
+			File.Exists(entry.Path) ? ChromaprintEngine.ExtractShiftedFingerprints(entry.Path, false, ct) : null;
+
+		/// <summary>
+		/// Second chance for pairs that scored just below the threshold: reads each clip once more and
+		/// compares it at sub-second offsets against the source fingerprints already in the database (#935).
+		/// Storing finer fingerprints for every file would cost several times the memory and a full audio
+		/// pass over the library, for the few pairs that need them. Changes nothing on the entries: a clip
+		/// that cannot be read now keeps the fingerprint it has.
+		/// </summary>
+		List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> RecheckNearMisses(
+			List<FileEntry> videos, IReadOnlyCollection<(int sourceIdx, int clipIdx)> nearMisses, float simThreshold) {
+			var found = new ConcurrentBag<(int sourceIdx, int clipIdx, float sim, double offsetSec)>();
+			// AudioFingerprintError next to a usable fingerprint: this very read took the process down
+			// before (crash journal), so it must not be repeated.
+			var clips = nearMisses.Where(m => !videos[m.clipIdx].Flags.Has(EntryFlags.AudioFingerprintError))
+				.GroupBy(m => m.clipIdx, m => m.sourceIdx).OrderBy(g => g.Key).ToList();
+			if (clips.Count == 0 || cancelationTokenSource.IsCancellationRequested)
+				return new();
+
+			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) just below the threshold, reading the audio of {clips.Count} clip(s) again to compare them at sub-second offsets...");
+			InitProgress(clips.Count, T("Scan.Stage.PartialNearMiss"));
+			// Reads whole files, so each drive gets the same limit as for the fingerprints themselves.
+			RunPerDrive(clips.ConvertAll(sources => videos[sources.Key]), "Near-miss clips", i => {
+				if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
+					return; // canceled while paused — the loop's token ends the remaining iterations
+
+				IGrouping<int, int> sources = clips[i];
+				FileEntry clip = videos[sources.Key];
+				uint[][]? shifted;
+				ScanCrashJournal.Begin(ScanCrashJournal.PhaseAudio, clip.Path);
+				try {
+					shifted = extractShiftedFingerprints(clip, cancelationTokenSource.Token);
+				}
+				finally {
+					ScanCrashJournal.End();
+				}
+				if (shifted != null) {
+					foreach (int sourceIdx in sources) {
+						var (sim, offsetSec) = CompareShiftedFingerprints(shifted, videos[sourceIdx].AudioFingerprint!, simThreshold);
+						if (sim >= simThreshold)
+							found.Add((sourceIdx, sources.Key, sim, offsetSec));
+					}
+				}
+				IncrementProgress(Path.GetFileName(clip.Path));
+			});
+			Logger.Instance.Info($"Partial clip detection: {found.Count} of these pair(s) match at a sub-second offset.");
+			return found.ToList();
+		}
+
+		/// <summary>
+		/// Best match of a clip's shifted fingerprints (<see cref="ChromaprintEngine.ExtractShiftedFingerprints"/>)
+		/// in a source. The offset is where the clip's own start lies in the source, never negative.
+		/// </summary>
+		internal static (float similarity, double offsetSec) CompareShiftedFingerprints(uint[][] shifted, uint[] source, float minSim = 0f) {
+			float bestSim = 0f;
+			double bestOffset = 0;
+			for (int k = 0; k < shifted.Length; k++) {
+				if (shifted[k].Length < 2) continue;
+				var (sim, block) = SlidingWindowCompare(shifted[k], source, Math.Max(bestSim, minSim));
+				if (sim > bestSim) {
+					bestSim = sim;
+					bestOffset = Math.Max(0, block - (k + 1) / (double)ChromaprintEngine.SubSecondSteps);
+				}
+			}
+			return (bestSim, bestOffset);
 		}
 
 		/// <summary>
@@ -2292,12 +2388,12 @@ namespace VDF.Core {
 		/// <paramref name="pairPrefilter"/> runs before a pair counts as checked;
 		/// <paramref name="tryMatchPair"/> returns similarity+offset for a match, null otherwise.
 		/// </summary>
-		(ConcurrentBag<(int sourceIdx, int clipIdx, float sim, int offsetSec)> Matches, long PairsChecked)
+		(ConcurrentBag<(int sourceIdx, int clipIdx, float sim, double offsetSec)> Matches, long PairsChecked)
 			CollectPartialMatchCandidates(
 				List<FileEntry> videos,
 				Func<int, int, bool>? pairPrefilter,
-				Func<int, int, (float sim, int offsetSec)?> tryMatchPair) {
-			var matches = new ConcurrentBag<(int sourceIdx, int clipIdx, float sim, int offsetSec)>();
+				Func<int, int, (float sim, double offsetSec)?> tryMatchPair) {
+			var matches = new ConcurrentBag<(int sourceIdx, int clipIdx, float sim, double offsetSec)>();
 			long pairsChecked = 0; // long: 162k videos are ~13 billion pairs - an int wrapped negative in the summary log (#865)
 			try {
 				Parallel.For(0, videos.Count - 1,
@@ -2341,10 +2437,10 @@ namespace VDF.Core {
 		/// </summary>
 		void EmitPartialClipAssignments(
 			List<FileEntry> videos,
-			List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)> assignments,
+			List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> assignments,
 			IReadOnlyDictionary<int, Guid> existingGroups,
 			DuplicateFlags clipFlags,
-			Action<FileEntry, FileEntry, float, int> logMatch) {
+			Action<FileEntry, FileEntry, float, double> logMatch) {
 			var addedSources = new HashSet<int>();
 			foreach (var (si, ci, sim, offsetSec, assignedGroupId) in assignments) {
 				FileEntry source = videos[si];
@@ -2376,10 +2472,10 @@ namespace VDF.Core {
 		/// assignment actually picks and repeats with the rejected pairs removed until every
 		/// assigned pair has passed. Each round rejects at least one pair, so it ends.
 		/// </summary>
-		internal List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)> AssignAndVerifyPartialClips(
+		internal List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> AssignAndVerifyPartialClips(
 			List<FileEntry> videos,
-			IEnumerable<(int sourceIdx, int clipIdx, float sim, int offsetSec)> matches,
-			Func<FileEntry, FileEntry, int, (bool pass, float visualSim)> verify) {
+			IEnumerable<(int sourceIdx, int clipIdx, float sim, double offsetSec)> matches,
+			Func<FileEntry, FileEntry, double, (bool pass, float visualSim)> verify) {
 			var candidates = matches.ToList();
 			var passed = new HashSet<(int, int)>();
 			var rejected = new HashSet<(int, int)>();
@@ -2414,16 +2510,16 @@ namespace VDF.Core {
 		/// the UI showing that pass's completed counters for minutes on end (#831).
 		/// <paramref name="verify"/> is injected so tests can drive the phase without FFmpeg.
 		/// </summary>
-		internal List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)> RunPartialClipVisualGate(
+		internal List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> RunPartialClipVisualGate(
 			List<FileEntry> videos,
-			List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)> assignments,
-			Func<FileEntry, FileEntry, int, (bool pass, float visualSim)> verify) {
+			List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> assignments,
+			Func<FileEntry, FileEntry, double, (bool pass, float visualSim)> verify) {
 
 			InitProgress(assignments.Count, T("Scan.Stage.PartialVisualVerify"));
 
 			int beforeCount = assignments.Count;
 			int dropped = 0;
-			var verified = new ConcurrentBag<(int, int, float, int, Guid)>();
+			var verified = new ConcurrentBag<(int, int, float, double, Guid)>();
 			try {
 				// Storage-tuned degree, NOT MatchingParallelDegree: unlike the audio
 				// fingerprint pass above (pure CPU over in-memory fingerprints), the visual
@@ -2473,7 +2569,7 @@ namespace VDF.Core {
 		/// video (#908). Avoids the window's very edges so intros/outros (often black or
 		/// text-only) don't dominate the result. Empty when no video overlaps the window.
 		/// </summary>
-		internal static List<double> PartialClipVisualSampleTimes(double sourceSec, double clipSec, int clipFingerprintSeconds, int offsetSec) {
+		internal static List<double> PartialClipVisualSampleTimes(double sourceSec, double clipSec, int clipFingerprintSeconds, double offsetSec) {
 			double window = Math.Min(clipSec, sourceSec - offsetSec);
 			if (clipFingerprintSeconds > 0)
 				window = Math.Min(window, clipFingerprintSeconds);
@@ -2499,7 +2595,7 @@ namespace VDF.Core {
 		/// pHash when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
 		/// Files whose decoding is blocked never get here (see <see cref="RunPartialClipVisualGate"/>).
 		/// </summary>
-		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, int offsetSec, out float visualSim) {
+		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, double offsetSec, out float visualSim) {
 			visualSim = 0f;
 			double sourceSec = (source.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 			double clipSec = (clip.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
@@ -2575,11 +2671,11 @@ namespace VDF.Core {
 		/// dropped, and their would-be source is omitted unless it has unclaimed clips of
 		/// its own. This prevents singleton groups in the output.
 		/// </summary>
-		internal static List<(int sourceIdx, int clipIdx, float sim, int offsetSec, Guid groupId)>
-			AssignPartialClipGroups(IEnumerable<(int sourceIdx, int clipIdx, float sim, int offsetSec)> matches) {
+		internal static List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)>
+			AssignPartialClipGroups(IEnumerable<(int sourceIdx, int clipIdx, float sim, double offsetSec)> matches) {
 			var sourceGroupId = new Dictionary<int, Guid>();
 			var assignedClips = new HashSet<int>();
-			var assignments = new List<(int, int, float, int, Guid)>();
+			var assignments = new List<(int, int, float, double, Guid)>();
 
 			foreach (var (si, ci, sim, offsetSec) in matches.OrderBy(m => m.sourceIdx).ThenBy(m => m.clipIdx)) {
 				if (!assignedClips.Add(ci)) continue;
@@ -2979,7 +3075,7 @@ namespace VDF.Core {
 			Logger.Instance.Info($"Explicit thumbnail retry: starting for {dupList.Count} item(s).");
 			int loaded = 0, placeholders = 0, skippedMissing = 0;
 			try {
-				await Parallel.ForEachAsync(dupList, new ParallelOptions { MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, (entry, cancellationToken) => {
+				await ForEachResultPerDrive(dupList, CancellationToken.None, (entry, cancellationToken) => {
 					List<byte[]>? list = null;
 					bool needsThumbnails = !Settings.IncludeMissingFiles || File.Exists(entry.Path);
 					List<TimeSpan>? timeStamps = null;
@@ -3062,7 +3158,7 @@ namespace VDF.Core {
 			var totalSw = Stopwatch.StartNew();
 			var sw = Stopwatch.StartNew();
 			try {
-				await Parallel.ForEachAsync(dupList, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, (entry, cancellationToken) => {
+				await ForEachResultPerDrive(dupList, cancelationTokenSource.Token, (entry, cancellationToken) => {
 					List<byte[]>? list = null;
 					bool needsThumbnails = !Settings.IncludeMissingFiles || File.Exists(entry.Path);
 					List<TimeSpan>? timeStamps = null;

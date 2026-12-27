@@ -18,6 +18,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using MemoryPack;
+using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 using static VDF.Core.FFTools.DecodeWorker.DecodeWorkerProtocol;
 
@@ -140,6 +141,14 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		}
 
 		/// <summary>
+		/// The silence to tolerate from a worker that opens a file and decodes <paramref name="positions"/>
+		/// frames: the native decoder's own limit for every position, plus the open. With less, a
+		/// worker still reading steadily from slow storage would be killed.
+		/// </summary>
+		static TimeSpan DecodeBudget(int positions) =>
+			TimeSpan.FromSeconds(30) + TimeSpan.FromMilliseconds((double)VideoStreamDecoder.DefaultPositionTimeoutMs * Math.Max(1, positions));
+
+		/// <summary>
 		/// Probe (when <paramref name="probe"/>) and sample <paramref name="positions"/> natively in a
 		/// worker. <paramref name="cachedKeys"/> are positions already sampled; <paramref name="wantRgb"/>
 		/// also returns the 224x224 embedding frame of every position.
@@ -147,8 +156,6 @@ namespace VDF.Core.FFTools.DecodeWorker {
 		internal WorkerSampleResult? ProbeAndSample(string path, bool probe, double durationSeconds, List<float> positions,
 			double maxSamplingDurationSeconds, IReadOnlyCollection<double> cachedKeys, bool wantRgb, bool extendedLogging, out WorkerOutcome outcome) {
 			var config = DecodeConfig.Current(extendedLogging);
-			// The worker's native decoder bounds each position by 15 s; allow for the open too.
-			TimeSpan budget = TimeSpan.FromSeconds(30 + 15 * Math.Max(1, positions.Count));
 			return Run(path, w => {
 				w.Write((byte)RequestKind.ProbeAndSample);
 				config.Write(w);
@@ -179,27 +186,35 @@ namespace VDF.Core.FFTools.DecodeWorker {
 						result.Rgb.Add((key, rgb));
 				}
 				return result;
-			}, budget, null, CancellationToken.None, out outcome);
+			}, DecodeBudget(positions.Count), null, CancellationToken.None, out outcome);
 		}
 
 		/// <summary>
-		/// Audio fingerprint in a worker (null: no fingerprint, as <see cref="ChromaprintEngine.ExtractFingerprint"/>).
+		/// Audio fingerprints in a worker, one per entry of <paramref name="shifts"/> (null: no
+		/// fingerprint, as <see cref="ChromaprintEngine.ExtractFingerprints"/>).
 		/// Long files report progress, which also keeps the watchdog quiet.
 		/// </summary>
-		internal uint[]? ExtractAudioFingerprint(string path, bool extendedLogging, CancellationToken cancellationToken, Action<double>? onProgress, out WorkerOutcome outcome) {
+		internal uint[][]? ExtractAudioFingerprints(string path, int[] shifts, bool extendedLogging, CancellationToken cancellationToken, Action<double>? onProgress, out WorkerOutcome outcome) {
 			var config = DecodeConfig.Current(extendedLogging);
 			// The native audio decoder already gives up on a read stalled for 120 s.
 			return Run(path, w => {
 				w.Write((byte)RequestKind.AudioFingerprint);
 				config.Write(w);
 				w.Write(path);
+				w.Write(shifts.Length);
+				foreach (int shift in shifts)
+					w.Write(shift);
 			}, r => {
 				if (!r.ReadBoolean())
 					return null;
-				var fingerprint = new uint[ReadCount(r, 100_000_000)];
-				for (int i = 0; i < fingerprint.Length; i++)
-					fingerprint[i] = r.ReadUInt32();
-				return fingerprint;
+				var fingerprints = new uint[ReadCount(r)][];
+				for (int k = 0; k < fingerprints.Length; k++) {
+					var fingerprint = new uint[ReadCount(r, 100_000_000)];
+					for (int i = 0; i < fingerprint.Length; i++)
+						fingerprint[i] = r.ReadUInt32();
+					fingerprints[k] = fingerprint;
+				}
+				return fingerprints;
 			}, TimeSpan.FromSeconds(300), onProgress, cancellationToken, out outcome);
 		}
 
@@ -217,7 +232,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 				w.Write(settings.JpegQuality);
 				w.Write(settings.SoftwareDecodeOnly);
 				w.Write(settings.Rgb224);
-			}, ReadBytes, TimeSpan.FromSeconds(90), null, CancellationToken.None, out outcome);
+			}, ReadBytes, DecodeBudget(1) + TimeSpan.FromSeconds(30), null, CancellationToken.None, out outcome);
 		}
 
 		/// <summary><see cref="FfmpegEngine.TryGetImageInfoAndGrayBytes"/> (native only) in a worker.</summary>
@@ -228,7 +243,7 @@ namespace VDF.Core.FFTools.DecodeWorker {
 				config.Write(w);
 				w.Write(path);
 			}, r => (Ok: r.ReadBoolean(), Gray: ReadBytes(r), Width: r.ReadInt32(), Height: r.ReadInt32()),
-				TimeSpan.FromSeconds(60), null, CancellationToken.None, out outcome);
+				DecodeBudget(1), null, CancellationToken.None, out outcome);
 			gray = result.Gray;
 			width = result.Width;
 			height = result.Height;

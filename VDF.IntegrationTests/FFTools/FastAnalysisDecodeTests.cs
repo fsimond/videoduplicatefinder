@@ -108,6 +108,31 @@ public sealed class FastAnalysisDecodeTests : IDisposable {
 		Assert.All(fast.Values, v => Assert.Equal(1024, v!.Length));
 	}
 
+	/// <summary>
+	/// AVI stores no presentation timestamps, so its keyframe decodes without one. The fast
+	/// decode, which also skips frames on the way, must get past that keyframe to the picture
+	/// at the target (color bars from 2 s on) instead of returning the one seconds before it.
+	/// </summary>
+	[SkippableFact]
+	public void Native_FastDecode_KeyframeWithoutPts_ReachesTheTarget() {
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
+		Skip.If(_fixture.Mpeg4Avi_NoKeyframePts == null, "AVI test video not generated");
+		using var guard = new FfmpegStaticStateGuard();
+		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.none;
+		var positions = new[] { 1.0, 3.0 };
+		FfmpegEngine.UseNativeBinding = true;
+		FfmpegEngine.FastAnalysisDecode = true;
+		var fast = FfmpegEngine.GetGrayFrames(_fixture.Mpeg4Avi_NoKeyframePts!, positions, extendedLogging: false);
+		FfmpegEngine.UseNativeBinding = false;
+		FfmpegEngine.FastAnalysisDecode = false;
+		var full = FfmpegEngine.GetGrayFrames(_fixture.Mpeg4Avi_NoKeyframePts!, positions, extendedLogging: false);
+		for (int i = 0; i < positions.Length; i++) {
+			float drift = GrayBytesUtils.PercentageDifference(full[i]!, fast[i]!);
+			Assert.True(drift < 0.05f, $"fast native decode is {drift:P2} away from the process at {positions[i]}s");
+		}
+	}
+
 	[SkippableTheory]
 	[InlineData(false)]
 	[InlineData(true)]
