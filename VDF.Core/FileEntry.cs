@@ -64,6 +64,12 @@ namespace VDF.Core {
 		/// <summary>False when no frame and no audio fingerprint was ever read, so the entry cannot match anything.</summary>
 		internal bool HasComparableData() => AudioFingerprint != null || grayBytes?.Values.Any(frame => frame != null) == true;
 
+		/// <summary>
+		/// A video is compared when at least half of its sampled frames can be read, and two videos match
+		/// by the frames both have, which must be as many. So a copy that is cut off or damaged is still found.
+		/// </summary>
+		internal static int RequiredFrames(int sampledFrames) => Math.Max(1, (sampledFrames + 1) / 2);
+
 		[MemoryPackInclude, MemoryPackOrder(0)]
 		internal string _Path;
 		[MemoryPackIgnore]
@@ -118,15 +124,15 @@ namespace VDF.Core {
 
 		// Transient compare-phase snapshot, built by ScanEngine.ScanForDuplicates and
 		// cleared when the phase ends. compareGray holds the gray-byte arrays aligned
-		// with the scan's thumbnail position order, comparePHashes the pHash of every
-		// sampled position (same order), and compareIndex the entry's position in the
-		// scan list. The per-pair hot path reads these instead of probing
-		// Dictionary<double,...> with computed keys and hashing the full path string
-		// for every candidate pair.
+		// with the scan's thumbnail position order (null where the video cannot be read),
+		// comparePHashes the pHash of every sampled position (same order, same gaps), and
+		// compareIndex the entry's position in the scan list. The per-pair hot path reads
+		// these instead of probing Dictionary<double,...> with computed keys and hashing
+		// the full path string for every candidate pair.
 		[MemoryPackIgnore]
 		internal byte[]?[]? compareGray;
 		[MemoryPackIgnore]
-		internal ulong[]? comparePHashes;
+		internal ulong?[]? comparePHashes;
 		// AI-pass snapshot, aligned like compareGray: the entry's quantized embeddings and,
 		// as black-frame guard, whether each position's gray frame has enough non-dark
 		// pixels to make its embedding trustworthy (two dark frames embed near-identically).

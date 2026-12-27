@@ -118,6 +118,18 @@ public sealed class ResultsPageTests : BunitContext {
 		Assert.Contains("@ 00:00:42", partialBadge.TextContent);
 	}
 
+	[Fact]
+	public void FilesThatCannotBeReadCompletely_ShowABadge() {
+		Guid group = Guid.NewGuid();
+		Seed("good.mp4", group);
+		Seed("cut.mp4", group, DuplicateFlags.Incomplete);
+
+		var page = RenderPage();
+
+		var card = Assert.Single(page.FindAll(".dup-card"), c => c.QuerySelector(".badge-incomplete") != null);
+		Assert.Contains("cut.mp4", card.TextContent);
+	}
+
 	// #899: a card lists the audio and subtitle languages, and only when there are any.
 	[Fact]
 	public void VideoCards_ShowTrackLanguages_WhenTheFileHasThem() {

@@ -103,6 +103,19 @@ public class OnnxEmbedderTests {
 		Assert.Equal(EmbeddingMath.Dimensions, store.GetEmbedding(entry, 3.0)!.Length);
 	}
 
+	/// <summary>Or every scan would open a damaged file again, for a frame that cannot be read.</summary>
+	[Fact]
+	public void EmbeddingPipeline_WantsNothingWhereTheVideoCannotBeRead() {
+		var entry = new FileEntry { Folder = @"D:\media" };
+		entry.Path = @"D:\media\damaged.mp4";
+		entry.grayBytes[1.0] = new byte[32 * 32];
+		entry.grayBytes[2.0] = null;
+
+		using var pipeline = new EmbeddingPipeline(TestModels.TinyEmbedderPath, new UnionEmbeddingStore(), CancellationToken.None);
+
+		Assert.Equal([true, false, true], new[] { 1.0, 2.0, 3.0 }.Select(position => pipeline.WantsEmbedding(entry, position)));
+	}
+
 	[Fact]
 	public async Task EmbeddingPipeline_RecyclesSubmittedFramesIntoThePool() {
 		// Frames are pool-owned after SubmitFrame (#878): once the batch is embedded,

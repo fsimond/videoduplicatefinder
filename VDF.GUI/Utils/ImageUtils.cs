@@ -36,8 +36,8 @@ namespace VDF.GUI.Utils {
 		/// time (WrappedFilmstrip, #834/#847). <paramref name="gridColumns"/> is the
 		/// caller's column count (from ThumbnailGridLayout, persisted on the item) so
 		/// compose and display always agree on the cell geometry; each frame occupies
-		/// the cell of its list index, even when a neighbor fails to decode. Pass 0 to
-		/// let the layout be derived from the decoded frames.
+		/// the cell of its list index, even when a neighbor fails to decode, and an empty
+		/// one is shown crossed out. Pass 0 to let the layout be derived from the decoded frames.
 		/// If <paramref name="jpegOut"/> is supplied, the composite JPEG is written there
 		/// FIRST, before the UI bitmap is built — that way a failure on the Avalonia side
 		/// still produces a valid cache entry (issue #751).
@@ -73,9 +73,12 @@ namespace VDF.GUI.Utils {
 				byte[] strip = new byte[(long)gridWidth * gridHeight * 4];
 				for (int i = 0; i < parts.Length; i++) {
 					var part = parts[i];
-					if (part == null) continue;
 					int xOffset = (i % columns) * cellWidth;
 					int yOffset = (i / columns) * cellHeight;
+					if (part == null) {
+						DrawUnreadableFrame(strip.AsSpan((yOffset * gridWidth + xOffset) * 4), gridWidth * 4, cellWidth, cellHeight);
+						continue;
+					}
 					using var fb = part.Lock();
 					int w = fb.Size.Width, h = fb.Size.Height;
 					bool isRgba = fb.Format == PixelFormat.Rgba8888;
@@ -159,6 +162,32 @@ namespace VDF.GUI.Utils {
 				x += bmp.PixelSize.Width;
 			}
 			return rtb;
+		}
+
+		/// <summary>
+		/// The picture in place of a frame that cannot be read, in the proportions of the video. Without one, the frames
+		/// after it would move up and stand next to other moments of the files they are compared with.
+		/// </summary>
+		public static unsafe Bitmap UnreadableFrame(double aspect) {
+			const int Width = 640;
+			int height = Math.Clamp((int)Math.Round(Width / aspect), 1, Width * 4);
+			var bitmap = new WriteableBitmap(new PixelSize(Width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+			using var fb = bitmap.Lock();
+			DrawUnreadableFrame(new Span<byte>((void*)fb.Address, fb.RowBytes * height), fb.RowBytes, Width, height);
+			return bitmap;
+		}
+
+		/// <summary>Draws a gray rectangle with a cross. <paramref name="pixels"/> (BGRA) starts at its upper left corner.</summary>
+		static void DrawUnreadableFrame(Span<byte> pixels, int rowBytes, int width, int height) {
+			const uint Background = 0xFF2B2B2B, Cross = 0xFF6E6E6E;
+			int thickness = Math.Clamp(width / 50, 2, width);
+			for (int y = 0; y < height; y++) {
+				Span<uint> row = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(pixels.Slice(y * rowBytes, width * 4));
+				row.Fill(Background);
+				int x = (width - thickness) * y / Math.Max(1, height - 1);
+				row.Slice(x, thickness).Fill(Cross);
+				row.Slice(width - thickness - x, thickness).Fill(Cross);
+			}
 		}
 
 		public static byte[] ToByteArray(this Bitmap image) {

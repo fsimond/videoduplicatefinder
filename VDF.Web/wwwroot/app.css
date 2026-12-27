@@ -63,6 +63,7 @@
 	--badge-best-bg: #3b82f6;
 	--badge-clip-bg: #8b5cf6;
 	--badge-ai-bg: #0d9488;
+	--badge-incomplete-bg: #b45309;
 
 	/* Card */
 	--card-border: #333;
@@ -129,6 +130,7 @@
 	--badge-best-bg: #2563eb;
 	--badge-clip-bg: #7c3aed;
 	--badge-ai-bg: #0f766e;
+	--badge-incomplete-bg: #b45309;
 
 	--card-border: #e2e8f0;
 	--card-hover-border: #2563eb;
@@ -637,6 +639,7 @@ input.input-invalid:focus { box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.2); }
 .badge-best { background: var(--badge-best-bg); color: #fff; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 11px; font-weight: 600; }
 .badge-partial-clip { background: var(--badge-clip-bg); color: #fff; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 11px; font-weight: 600; }
 .badge-ai-matched { background: var(--badge-ai-bg); color: #fff; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 11px; font-weight: 600; }
+.badge-incomplete { background: var(--badge-incomplete-bg); color: #fff; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 11px; font-weight: 600; }
 
 /* ===== Hidden cards indicator ===== */
 .hidden-indicator {

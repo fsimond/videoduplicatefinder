@@ -122,6 +122,23 @@ public class ResultFormatterTests {
 		Assert.Contains("\"PartialClip, AiMatched\"", lines[1]);
 	}
 
+	[Fact]
+	public void IncompleteFiles_AreMarkedInEveryFormat() {
+		var items = new List<DuplicateItem> {
+			MakeItem(Group1, path: "/test/good.mp4"),
+			MakeItem(Group1, path: "/test/cut.mp4", flags: VDF.Core.DuplicateFlags.Incomplete),
+		};
+
+		var text = ResultFormatter.Format(items, OutputFormat.Text).ReplaceLineEndings("\n").Split('\n');
+		Assert.Contains(text, line => line.EndsWith("/test/cut.mp4 [incomplete]"));
+		Assert.Contains(text, line => line.EndsWith("/test/good.mp4"));
+
+		Assert.Contains(ResultFormatter.Format(items, OutputFormat.Csv).Split('\n'), line => line.Contains("/test/cut.mp4") && line.Contains(",Incomplete,"));
+
+		using var json = JsonDocument.Parse(ResultFormatter.Format(items, OutputFormat.Json));
+		Assert.Equal(["None", "Incomplete"], json.RootElement[0].GetProperty("Items").EnumerateArray().Select(i => i.GetProperty("Flags").ToString()));
+	}
+
 	// #899: the track languages are the last two CSV columns ("GER, ENG" stays one field),
 	// part of the text output's detail line, and plain properties in the JSON.
 	[Fact]

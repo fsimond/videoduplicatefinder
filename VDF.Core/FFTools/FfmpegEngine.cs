@@ -141,25 +141,27 @@ namespace VDF.Core.FFTools {
 				: NativeFailureLogMode.Suppressed;
 		}
 
-		static void RecordNativeFailure(string file, Exception e) {
+		/// <param name="detail"><see cref="BuildNativeFailureDetail"/>, unless called right after the failure.</param>
+		static void RecordNativeFailure(string file, Exception e, string? detail = null) {
 			if (_nativeDisabledForSession)
 				return;
+			detail ??= BuildNativeFailureDetail(e);
 			int n = ++_nativeConsecutiveFailures;
 			if (n >= NativeFailureThreshold) {
 				_nativeDisabledForSession = true;
 				Logger.Instance.Warn(
 					$"Native FFmpeg binding failed on {n} consecutive files; using process mode for the rest of this scan. " +
-					$"Last error on '{file}': {e.GetType().Name}: {e.Message}.{BuildNativeFailureDetail(e)} " +
+					$"Last error on '{file}': {e.GetType().Name}: {e.Message}.{detail} " +
 					$"If this persists, set hardware acceleration to 'none' or disable 'Use native FFmpeg binding'.");
 				return;
 			}
 			int logged = Interlocked.Increment(ref _nativeFailureLogCount);
 			switch (GetNativeFailureLogMode(logged)) {
 				case NativeFailureLogMode.Full:
-					Logger.Instance.Warn($"Failed using native FFmpeg binding on '{file}', switching to process mode. Exception: {e}{BuildNativeFailureDetail(e)}");
+					Logger.Instance.Warn($"Failed using native FFmpeg binding on '{file}', switching to process mode. Exception: {e}{detail}");
 					break;
 				case NativeFailureLogMode.Compact:
-					Logger.Instance.Warn($"Failed using native FFmpeg binding on '{file}', switching to process mode ({logged} native failures this scan; stack traces suppressed after the first {NativeFailureFullDetailLimit}): {e.Message}{BuildNativeFailureDetail(e)}");
+					Logger.Instance.Warn($"Failed using native FFmpeg binding on '{file}', switching to process mode ({logged} native failures this scan; stack traces suppressed after the first {NativeFailureFullDetailLimit}): {e.Message}{detail}");
 					break;
 				case NativeFailureLogMode.Summary:
 					Logger.Instance.Warn($"Native FFmpeg binding has failed on {logged} files this scan (per-file warnings suppressed after the first {NativeFailureCompactLimit}). Last: '{file}': {e.Message}");
@@ -328,6 +330,17 @@ namespace VDF.Core.FFTools {
 			return missing;
 		}
 
+		/// <summary>The sampled moments of a video in seconds, by which its frames are stored. All the same when its length is unknown.</summary>
+		static IEnumerable<double> GetPositionKeys(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds) =>
+			positions.Select(p => videoFile.GetGrayBytesIndex(p, maxSamplingDurationSeconds));
+
+		/// <summary>The sampled moments that still have to be decoded, for the gray frame or for the sink.</summary>
+		static List<double> GetOpenPositions(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, AI.IEmbeddingFrameSink? embeddingSink) =>
+			GetPositionKeys(videoFile, positions, maxSamplingDurationSeconds)
+				.Where(p => !videoFile.grayBytes.ContainsKey(p) || embeddingSink?.WantsEmbedding(videoFile, p) == true)
+				.Distinct()
+				.ToList();
+
 		/// <summary>
 		/// Source pixel format for scaling a decoded frame. The frame's own format is
 		/// authoritative: the open-time codec-context value comes from container metadata,
@@ -341,27 +354,50 @@ namespace VDF.Core.FFTools {
 
 		/// <summary>
 		/// Opens a single <see cref="VideoStreamDecoder"/> and a single <see cref="VideoFrameConverter"/>
-		/// for the file, then walks the requested positions reusing both. This avoids the per-position
-		/// avformat_open_input + sws_getContext cost of looping <see cref="GetThumbnail"/>.
+		/// for the file, then walks the <paramref name="open"/> positions (<see cref="GetOpenPositions"/>)
+		/// reusing both. This avoids the per-position avformat_open_input + sws_getContext cost of
+		/// looping <see cref="GetThumbnail"/>.
 		///
-		/// On any FFmpeg error we abort and return false; the caller falls back to the per-sample
-		/// CLI/native path so partial extraction still succeeds. Already-cached positions are skipped.
-		/// <paramref name="failureCategory"/> reports the classified cause of a failure so the
-		/// caller can decide whether that fallback is worth attempting at all (#867).
+		/// Every position that was decoded is removed from the list. One that fails stays in it, and the
+		/// walk goes on: the rest of a damaged file may be fine. Only a file FFmpeg takes too long on is
+		/// left at once. True when no position is left; the caller falls back to the per-sample CLI/native
+		/// path for the others. <paramref name="failureCategory"/> reports the classified cause of their
+		/// failure (CorruptOrTruncated only if it applies to all) so the caller can decide whether that
+		/// fallback is worth attempting at all (#867).
 		/// <paramref name="optional"/> frames may fail without a word: that says nothing about the file.
 		/// </summary>
 		static unsafe bool TryGetGrayBytesFromVideoNativeBatch(
 			FileEntry videoFile,
-			List<float> positions,
-			double maxSamplingDurationSeconds,
-			ref int tooDarkCounter,
-			Action<int>? onSampleComplete,
+			List<double> open,
 			out FfmpegErrorCategory failureCategory,
+			Action? onSampleComplete = null,
 			AI.IEmbeddingFrameSink? embeddingSink = null,
 			VideoStreamDecoder? openDecoder = null,
 			bool optional = false) {
 			const int N = 32;
-			failureCategory = FfmpegErrorCategory.Unknown;
+			double[] positions = open.ToArray();
+			var category = FfmpegErrorCategory.Unknown;
+			Exception? firstError = null;
+			string firstErrorDetail = string.Empty;
+			void NoteFailure(Exception e) {
+				if (optional)
+					return;
+				// Same diagnostics combination BuildNativeFailureDetail logs, so the category
+				// always matches the Hint the user sees for this failure.
+				string diagnostics = FfmpegLogCapture.GetRecent();
+				FfmpegErrorCategory cause = FfmpegErrorClassifier.Categorize(
+					diagnostics.Length > 0 ? $"{diagnostics} {e.Message}" : e.Message);
+				if (firstError == null || cause != FfmpegErrorCategory.CorruptOrTruncated)
+					category = cause;
+				if (firstError != null)
+					return;
+				firstError = e;
+				firstErrorDetail = BuildNativeFailureDetail(e);
+			}
+
+			failureCategory = category;
+			if (positions.Length == 0)
+				return true;
 			try {
 				FfmpegLogCapture.Reset();
 				// Reuse the decoder the probe step opened (OpenNativeForProbe); the caller owns it.
@@ -374,14 +410,21 @@ namespace VDF.Core.FFTools {
 				Size converterSourceSize = default;
 				AVPixelFormat converterSrcFmt = AVPixelFormat.AV_PIX_FMT_NONE;
 				try {
-					for (int i = 0; i < positions.Count; i++) {
-						double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-						bool needGray = !videoFile.grayBytes.ContainsKey(position);
-						bool needEmbedding = embeddingSink?.WantsEmbedding(videoFile, position) == true;
-						if (!needGray && !needEmbedding) {
-							onSampleComplete?.Invoke(i + 1);
+					foreach (double position in positions) {
+						try {
+							Decode(position);
+						}
+						catch (Exception e) when (!vsd.RanOutOfTime) {
+							NoteFailure(e);
 							continue;
 						}
+						open.Remove(position);
+						onSampleComplete?.Invoke();
+					}
+
+					void Decode(double position) {
+						bool needGray = !videoFile.grayBytes.ContainsKey(position);
+						bool needEmbedding = embeddingSink?.WantsEmbedding(videoFile, position) == true;
 
 						if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.FromSeconds(position)))
 							throw new Exception($"TryDecodeFrame failed at pos={position} for '{videoFile.Path}'");
@@ -418,9 +461,6 @@ namespace VDF.Core.FFTools {
 						if (needGray) {
 							AVFrame convertedFrame = converter.Convert(srcFrame);
 							byte[] data = orientation.Apply(ExtractGray32FromFrame(convertedFrame), N, N, 1);
-
-							if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-								tooDarkCounter++;
 							videoFile.grayBytes.Add(position, data);
 							videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
 						}
@@ -433,32 +473,26 @@ namespace VDF.Core.FFTools {
 							embeddingSink!.SubmitFrame(videoFile, position, orientation.Apply(
 								ExtractRgb224FromFrame(aiConverter.Convert(srcFrame)), AI.OnnxEmbedder.InputSide, AI.OnnxEmbedder.InputSide, 3));
 						}
-
-						onSampleComplete?.Invoke(i + 1);
 					}
 				}
 				finally {
 					converter?.Dispose();
 					aiConverter?.Dispose();
 				}
-				RecordNativeSuccess();
-				return true;
 			}
-			catch (Exception) when (optional) {
-				return false;
+			catch (Exception e) { // the file could not be opened, or FFmpeg took too long
+				NoteFailure(e);
 			}
-			catch (Exception e) {
-				// Same diagnostics combination BuildNativeFailureDetail logs, so the category
-				// always matches the Hint the user sees for this failure.
-				string diagnostics = FfmpegLogCapture.GetRecent();
-				failureCategory = FfmpegErrorClassifier.Categorize(
-					diagnostics.Length > 0 ? $"{diagnostics} {e.Message}" : e.Message);
-				// One failure recorded per video file (not per position) so the session
-				// circuit breaker reflects per-file native health (issues #793/#795). The
-				// per-sample fallback below still re-attempts native but does not record.
-				RecordNativeFailure(videoFile.Path, e);
-				return false;
-			}
+
+			failureCategory = category;
+			if (open.Count < positions.Length)
+				RecordNativeSuccess(); // so that damaged files do not turn native decoding off
+			// One failure recorded per video file (not per position) so the session
+			// circuit breaker reflects per-file native health (issues #793/#795). The
+			// per-sample fallback below still re-attempts native but does not record.
+			if (firstError != null)
+				RecordNativeFailure(videoFile.Path, firstError, firstErrorDetail);
+			return open.Count == 0;
 		}
 
 		/// <summary>
@@ -1072,11 +1106,9 @@ namespace VDF.Core.FFTools {
 		/// runs for a probe-and-sample request. <paramref name="openDecoder"/> stays owned by the caller.
 		/// </summary>
 		internal static bool TrySampleNative(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds,
-			AI.IEmbeddingFrameSink? embeddingSink, VideoStreamDecoder? openDecoder, out FfmpegErrorCategory failureCategory) {
-			int tooDarkCounter = 0;
-			return TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter,
-				null, out failureCategory, embeddingSink, openDecoder);
-		}
+			AI.IEmbeddingFrameSink? embeddingSink, VideoStreamDecoder? openDecoder, out FfmpegErrorCategory failureCategory) =>
+			TryGetGrayBytesFromVideoNativeBatch(videoFile, GetOpenPositions(videoFile, positions, maxSamplingDurationSeconds, embeddingSink),
+				out failureCategory, null, embeddingSink, openDecoder);
 
 		/// <summary>
 		/// Samples a video that ends just before a full second for that length as well
@@ -1087,10 +1119,9 @@ namespace VDF.Core.FFTools {
 		/// </summary>
 		static void SampleForNextFullSecond(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging,
 			VideoStreamDecoder? openDecoder, DecodeWorker.WorkerSampleResult? prefetched, CancellationToken cancelToken) {
-			int tooDarkCounter = 0;
 			// A worker that has just probed the file took these samples along.
 			if (prefetched != null)
-				ApplyWorkerSamples(videoFile, prefetched, positions, maxSamplingDurationSeconds, null, ref tooDarkCounter);
+				ApplyWorkerSamples(videoFile, prefetched);
 			if (!NeedsNextSecondSamples(videoFile, positions, maxSamplingDurationSeconds))
 				return;
 
@@ -1100,7 +1131,7 @@ namespace VDF.Core.FFTools {
 					videoFile.grayBytes.Keys, wantRgb: false, extendedLogging, out outcome, cancelToken);
 				cancelToken.ThrowIfCancellationRequested();
 				if (result != null)
-					ApplyWorkerSamples(videoFile, result, positions, maxSamplingDurationSeconds, null, ref tooDarkCounter);
+					ApplyWorkerSamples(videoFile, result);
 			}
 			if (outcome == DecodeWorker.WorkerOutcome.Unavailable && ShouldUseNativeBinding)
 				SampleNextSecondNative(videoFile, positions, maxSamplingDurationSeconds, openDecoder);
@@ -1137,28 +1168,25 @@ namespace VDF.Core.FFTools {
 		internal static void SampleNextSecondNative(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, VideoStreamDecoder? openDecoder) {
 			if (videoFile.ForNextFullSecond(maxSamplingDurationSeconds) is not { } next)
 				return;
-			int tooDarkCounter = 0;
-			TryGetGrayBytesFromVideoNativeBatch(next, positions, maxSamplingDurationSeconds, ref tooDarkCounter,
-				null, out _, null, openDecoder, optional: true);
+			TryGetGrayBytesFromVideoNativeBatch(next, GetOpenPositions(next, positions, maxSamplingDurationSeconds, null),
+				out _, openDecoder: openDecoder, optional: true);
 			for (int i = 0; i < positions.Count; i++)
 				next.grayBytes.TryAdd(next.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds), null);
 		}
 
 		/// <summary>
 		/// Adds the frames a decode worker returned to <paramref name="videoFile"/>: gray frames
-		/// with their pHash (counting the dark ones among the video's own positions), and
-		/// embedding frames the sink still wants.
+		/// with their pHash, and embedding frames the sink still wants. Positions that have all
+		/// their frames now are removed from <paramref name="open"/>.
 		/// </summary>
-		static void ApplyWorkerSamples(FileEntry videoFile, DecodeWorker.WorkerSampleResult result, List<float> positions, double maxSamplingDurationSeconds,
-			AI.IEmbeddingFrameSink? embeddingSink, ref int tooDarkCounter) {
+		static void ApplyWorkerSamples(FileEntry videoFile, DecodeWorker.WorkerSampleResult result,
+			AI.IEmbeddingFrameSink? embeddingSink = null, List<double>? open = null) {
 			foreach (var (key, gray) in result.Gray) {
-				if (!videoFile.grayBytes.TryAdd(key, gray) || gray == null)
-					continue;
-				videoFile.PHashes[key] = pHash.PerceptualHash.ComputePHashFromGray32x32(gray);
-				if (!GrayBytesUtils.VerifyGrayScaleValues(gray) &&
-					positions.Exists(p => videoFile.GetGrayBytesIndex(p, maxSamplingDurationSeconds) == key))
-					tooDarkCounter++;
+				if (videoFile.grayBytes.TryAdd(key, gray) && gray != null)
+					videoFile.PHashes[key] = pHash.PerceptualHash.ComputePHashFromGray32x32(gray);
 			}
+			open?.RemoveAll(p => videoFile.grayBytes.ContainsKey(p) &&
+				(result.Rgb.Exists(f => f.Key == p) || embeddingSink?.WantsEmbedding(videoFile, p) != true));
 			foreach (var (key, rgb) in result.Rgb) {
 				if (embeddingSink?.WantsEmbedding(videoFile, key) == true)
 					embeddingSink.SubmitFrame(videoFile, key, rgb);
@@ -1230,26 +1258,77 @@ namespace VDF.Core.FFTools {
 			return true;
 		}
 
+		/// <summary>
+		/// Samples the gray frames <see cref="GetGrayBytesFromVideo"/> compares videos by, and the frames
+		/// the sink wants. A copy that is cut off or damaged stays usable as long as at least half of the
+		/// positions can be read (<see cref="FileEntry.RequiredFrames"/>). The gaps are stored (null) then,
+		/// so that later scans do not try them again.
+		/// </summary>
 		static bool SampleOwnPositions(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete, AI.IEmbeddingFrameSink? embeddingSink, VideoStreamDecoder? openDecoder, DecodeWorker.WorkerSampleResult? prefetched, CancellationToken cancelToken) {
-			// Count missing up front so the TooDark check below compares against samples
-			// we actually extracted this run, not the total positions (which may already
-			// be partially cached from a prior scan).
-			int missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
-			bool missingEmbeddings = HasMissingEmbeddings(videoFile, positions, maxSamplingDurationSeconds, embeddingSink);
-			if (missingPositions == 0 && !missingEmbeddings) {
-				for (int i = 0; i < positions.Count; i++)
-					onSampleComplete?.Invoke(i + 1);
+			bool samplesGray = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds) > 0;
+			if (!DecodeOwnPositions(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, onSampleComplete, embeddingSink, openDecoder, prefetched, out bool timedOut, cancelToken))
+				return false;
+
+			var gaps = new List<double>();
+			int readable = 0, dark = 0;
+			foreach (double position in GetPositionKeys(videoFile, positions, maxSamplingDurationSeconds)) {
+				if (!videoFile.grayBytes.TryGetValue(position, out byte[]? gray))
+					continue; // given up, too many others failed
+				if (gray == null) {
+					gaps.Add(position);
+					continue;
+				}
+				readable++;
+				if (!GrayBytesUtils.VerifyGrayScaleValues(gray))
+					dark++;
+			}
+			string WhereItFails() => $"'{videoFile.Path}' cannot be read at {gaps.Count} of {positions.Count} sampled moments " +
+				$"({string.Join(", ", gaps.Distinct().Select(g => TimeSpan.FromSeconds(g).ToString(@"hh\:mm\:ss")))}), so it may be damaged or incomplete.";
+
+			if (readable < FileEntry.RequiredFrames(positions.Count)) {
+				if (!samplesGray) {
+					// Read in an earlier scan that sampled other positions as well.
+					Logger.Instance.Warn($"{WhereItFails()} It is left out of this scan.");
+					return false;
+				}
+				// The gaps go, so that a file whose mark is removed is sampled anew.
+				gaps.ForEach(g => videoFile.grayBytes.Remove(g));
+				if (!timedOut)
+					Logger.Instance.Warn($"{WhereItFails()} It is excluded from this and future scans (unless 'Always retry failed sampling' is enabled).");
+				videoFile.MarkSamplingFailed(timedOut);
+				return false;
+			}
+			if (samplesGray && dark == readable) {
+				videoFile.Flags.Set(EntryFlags.TooDark);
+				Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
+				return false;
+			}
+			if (samplesGray && gaps.Count > 0)
+				Logger.Instance.Warn($"{WhereItFails()} It is compared by the other moments.");
+			return true;
+		}
+
+		/// <summary>
+		/// Decodes what is missing at the positions of a video and stores a gap (null) where that fails,
+		/// up to the point where the video has too few frames left anyway. False when the file must be left
+		/// out of this scan whatever was read; it is marked for that already.
+		/// </summary>
+		static bool DecodeOwnPositions(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete, AI.IEmbeddingFrameSink? embeddingSink, VideoStreamDecoder? openDecoder, DecodeWorker.WorkerSampleResult? prefetched, out bool timedOut, CancellationToken cancelToken) {
+			timedOut = false;
+			List<double> open = GetOpenPositions(videoFile, positions, maxSamplingDurationSeconds, embeddingSink);
+			void ReportProgress() => onSampleComplete?.Invoke(positions.Count - open.Count);
+			if (open.Count == 0) {
+				ReportProgress();
 				return true;
 			}
 
-			int tooDarkCounter = 0;
-
+			var failureCategory = FfmpegErrorCategory.Unknown;
 			// Isolated native decoding: the same batch, run by a decode worker process.
 			if (DecodeWorkers is { } pool && prefetched?.Status != DecodeWorker.DecodeWorkerProtocol.SampleStatus.ProbeFailed) {
 				DecodeWorker.WorkerSampleResult? result = prefetched;
 				var outcome = DecodeWorker.WorkerOutcome.Completed;
-				result ??= pool.ProbeAndSample(videoFile.Path, videoFile.mediaInfo, positions, maxSamplingDurationSeconds,
-					videoFile.grayBytes.Keys, wantRgb: missingEmbeddings, extendedLogging, out outcome, cancelToken);
+				result ??= pool.ProbeAndSample(videoFile.Path, videoFile.mediaInfo, positions, maxSamplingDurationSeconds, videoFile.grayBytes.Keys,
+					wantRgb: HasMissingEmbeddings(videoFile, positions, maxSamplingDurationSeconds, embeddingSink), extendedLogging, out outcome, cancelToken);
 				cancelToken.ThrowIfCancellationRequested();
 				if (outcome == DecodeWorker.WorkerOutcome.Crashed) {
 					// Same consequence as a crash-journal quarantine (#861): skipped from now on,
@@ -1259,27 +1338,9 @@ namespace VDF.Core.FFTools {
 					return false;
 				}
 				if (outcome == DecodeWorker.WorkerOutcome.Completed && result != null) {
-					ApplyWorkerSamples(videoFile, result, positions, maxSamplingDurationSeconds, embeddingSink, ref tooDarkCounter);
-					if (result.Status == DecodeWorker.DecodeWorkerProtocol.SampleStatus.Ok) {
-						for (int i = 0; i < positions.Count; i++)
-							onSampleComplete?.Invoke(i + 1);
-						if (missingPositions > 0 && tooDarkCounter == missingPositions) {
-							videoFile.Flags.Set(EntryFlags.TooDark);
-							Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
-							return false;
-						}
-						return true;
-					}
-					if (ShouldSkipProcessRetryForCorruptFile(result.FailureCategory, GetConfiguredHardwareDeviceType())) {
-						if (CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds) == 0)
-							return true;
-						videoFile.MarkSamplingFailed();
-						Logger.Instance.Warn(
-							$"Skipping process-mode retry for '{videoFile.Path}': the decode failure above indicates a truncated or corrupt file, " +
-							"and the FFmpeg process would fail the same way, only slower. The file is excluded from this scan " +
-							"(and future scans, unless 'Always retry failed sampling' is enabled).");
-						return false;
-					}
+					ApplyWorkerSamples(videoFile, result, embeddingSink, open);
+					failureCategory = result.FailureCategory;
+					ReportProgress();
 				}
 				// Timed out, no worker, or a failure the FFmpeg process may still get past.
 			}
@@ -1287,92 +1348,66 @@ namespace VDF.Core.FFTools {
 			// Native batch path: open file + decoder + sws context once, walk all positions.
 			// The for-loop fallback below recreates them per position, so on a 4-position scan
 			// this avoids ~3x of the per-file FFmpeg setup cost.
-			if (ShouldUseNativeBinding) {
-				if (TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter, onSampleComplete, out FfmpegErrorCategory nativeFailureCategory, embeddingSink, openDecoder)) {
-					if (missingPositions > 0 && tooDarkCounter == missingPositions) {
-						videoFile.Flags.Set(EntryFlags.TooDark);
-						Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
-						return false;
-					}
-					return true;
-				}
-				if (ShouldSkipProcessRetryForCorruptFile(nativeFailureCategory, GetConfiguredHardwareDeviceType())) {
-					// The gray frames may all be present (cached, or extracted before the
-					// failure) with only AI embedding frames missing — then the file stays
-					// fully comparable and the AI pass simply abstains for it.
-					if (CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds) == 0)
-						return true;
-					videoFile.MarkSamplingFailed();
-					Logger.Instance.Warn(
-						$"Skipping process-mode retry for '{videoFile.Path}': the decode failure above indicates a truncated or corrupt file, " +
-						"and the FFmpeg process would fail the same way, only slower. The file is excluded from this scan " +
-						"(and future scans, unless 'Always retry failed sampling' is enabled).");
-					return false;
-				}
+			if (open.Count > 0 && ShouldUseNativeBinding)
+				TryGetGrayBytesFromVideoNativeBatch(videoFile, open, out failureCategory, ReportProgress, embeddingSink, openDecoder);
+
+			bool givenUp = false;
+			if (open.Count > 0 && ShouldSkipProcessRetryForCorruptFile(failureCategory, GetConfiguredHardwareDeviceType())) {
+				givenUp = true;
+				Logger.Instance.Warn(
+					$"Skipping process-mode retry for '{videoFile.Path}': the decode failure above indicates a truncated or corrupt file, " +
+					"and the FFmpeg process would fail the same way, only slower.");
 			}
 
-			// Re-count: the batch path may have populated some positions before throwing.
-			missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
-
-			tooDarkCounter = 0;
-			for (int i = 0; i < positions.Count; i++) {
-				double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
+			int gaps = GetPositionKeys(videoFile, positions, maxSamplingDurationSeconds)
+				.Count(p => videoFile.grayBytes.TryGetValue(p, out byte[]? gray) && gray == null);
+			int allowedGaps = positions.Count - FileEntry.RequiredFrames(positions.Count);
+			foreach (double position in open.ToArray()) {
+				if (gaps > allowedGaps)
+					break;
 				bool needGray = !videoFile.grayBytes.ContainsKey(position);
 				bool needRgb = embeddingSink?.WantsEmbedding(videoFile, position) == true;
-
-				// Both frames wanted: one seek+decode via the split filter instead of two
-				// full FFmpeg runs. Not with CustomFFArguments — see GetGrayAndRgb224Cli.
-				if (needGray && needRgb && string.IsNullOrWhiteSpace(CustomFFArguments)) {
-					(byte[]? data, byte[]? rgb) = GetGrayAndRgb224Cli(videoFile.Path, TimeSpan.FromSeconds(position), softwareDecodeOnly: false, extendedLogging, out bool timedOut, cancelToken);
-					if (data == null) {
-						videoFile.MarkSamplingFailed(timedOut);
-						return false;
-					}
-					if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-						tooDarkCounter++;
-					videoFile.grayBytes.Add(position, data);
-					videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
-					// RGB failure is not fatal — the entry simply stays without this
-					// embedding and the AI pass abstains for it.
-					if (rgb != null)
-						embeddingSink!.SubmitFrame(videoFile, position, rgb);
-					onSampleComplete?.Invoke(i + 1);
-					continue;
+				byte[]? gray = null, rgb = null;
+				if (!givenUp && needGray && needRgb && string.IsNullOrWhiteSpace(CustomFFArguments)) {
+					// Both frames wanted: one seek+decode via the split filter instead of two
+					// full FFmpeg runs. Not with CustomFFArguments — see GetGrayAndRgb224Cli.
+					(gray, rgb) = GetGrayAndRgb224Cli(videoFile.Path, TimeSpan.FromSeconds(position), softwareDecodeOnly: false, extendedLogging, out timedOut, cancelToken);
+				}
+				else if (!givenUp) {
+					if (needGray)
+						gray = GetThumbnail(new FfmpegSettings {
+							File = videoFile.Path,
+							Position = TimeSpan.FromSeconds(position),
+							GrayScale = 1,
+						}, extendedLogging, out timedOut, cancelToken);
+					if (needRgb && (gray != null || !needGray))
+						rgb = GetThumbnail(new FfmpegSettings {
+							File = videoFile.Path,
+							Position = TimeSpan.FromSeconds(position),
+							Rgb224 = true,
+						}, extendedLogging, out _, cancelToken);
 				}
 
 				if (needGray) {
-					var data = GetThumbnail(new FfmpegSettings {
-						File = videoFile.Path,
-						Position = TimeSpan.FromSeconds(position),
-						GrayScale = 1,
-					}, extendedLogging, out bool timedOut, cancelToken);
-					if (data == null) {
-						videoFile.MarkSamplingFailed(timedOut);
-						return false;
+					if (gray == null && timedOut) {
+						if (!videoFile.Flags.Any(EntryFlags.SamplingFailed | EntryFlags.ThumbnailError)) {
+							videoFile.MarkSamplingFailed(timedOut);
+							return false;
+						}
+						givenUp = true; // out of time in two scans in a row: the others would take as long
 					}
-					if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-						tooDarkCounter++;
-					videoFile.grayBytes.Add(position, data);
-					videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
+					videoFile.grayBytes.Add(position, gray);
+					if (gray != null)
+						videoFile.PHashes[position] = pHash.PerceptualHash.ComputePHashFromGray32x32(gray);
+					else
+						gaps++;
 				}
-
 				// AI frame for the same position: its failure is not fatal — the entry
 				// simply stays without this embedding and the AI pass abstains for it.
-				if (needRgb) {
-					byte[]? rgb = GetThumbnail(new FfmpegSettings {
-						File = videoFile.Path,
-						Position = TimeSpan.FromSeconds(position),
-						Rgb224 = true,
-					}, extendedLogging, out _, cancelToken);
-					if (rgb != null)
-						embeddingSink!.SubmitFrame(videoFile, position, rgb);
-				}
-				onSampleComplete?.Invoke(i + 1);
-			}
-			if (missingPositions > 0 && tooDarkCounter == missingPositions) {
-				videoFile.Flags.Set(EntryFlags.TooDark);
-				Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
-				return false;
+				if (rgb != null)
+					embeddingSink!.SubmitFrame(videoFile, position, rgb);
+				open.Remove(position);
+				ReportProgress();
 			}
 			return true;
 		}

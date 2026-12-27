@@ -102,6 +102,27 @@ namespace VDF.GUI.Tests {
 			Assert.False(large.ItemInfo.IsBestSize);
 		}
 
+		/// <summary>The header of a damaged file promises a size and quality that the file does not have.</summary>
+		[Fact]
+		public void SizePreference_LeavesDamagedFilesOut_WhileThereIsACompleteOne() {
+			Guid g = Guid.NewGuid(), h = Guid.NewGuid();
+			var complete = Image("c", 500, group: g);
+			var better = Image("b", 700, group: g);
+			var smallest = Image("s", 100, group: g);
+			var largest = Image("l", 900, group: g);
+			var onlyDamaged = Image("o", 50, group: h);
+			var onlyDamaged2 = Image("o2", 60, group: h);
+			foreach (var damaged in new[] { smallest, largest, onlyDamaged, onlyDamaged2 })
+				(damaged.ItemInfo.Flags, damaged.ItemInfo.IsBestSize) = (VDF.Core.DuplicateFlags.Incomplete, true);
+			var items = new[] { complete, better, smallest, largest, onlyDamaged, onlyDamaged2 };
+
+			MainWindowVM.ApplySizePreference(items, preferLarger: true);
+			Assert.Equal([better, onlyDamaged2], items.Where(i => i.ItemInfo.IsBestSize));
+
+			MainWindowVM.ApplySizePreference(items, preferLarger: false);
+			Assert.Equal([complete, onlyDamaged], items.Where(i => i.ItemInfo.IsBestSize));
+		}
+
 		static DuplicateItemVM Video(Guid group, string path, long size, TimeSpan duration, bool bestSize, bool bestDuration) => new() {
 			ItemInfo = new DuplicateItem {
 				GroupId = group, Path = path, SizeLong = size, Duration = duration, Similarity = 100f,

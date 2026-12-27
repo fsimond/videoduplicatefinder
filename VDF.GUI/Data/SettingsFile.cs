@@ -393,7 +393,7 @@ namespace VDF.GUI.Data {
 		public int Thumbnails {
 			get;
 			set => this.RaiseAndSetIfChanged(ref field, value);
-		} = 1;
+		} = 3;
 		[JsonPropertyName("CustomCommands")]
 		public CustomActionCommands CustomCommands { get; set; } = new();
 		[JsonPropertyName("CustomDatabaseFolder")]

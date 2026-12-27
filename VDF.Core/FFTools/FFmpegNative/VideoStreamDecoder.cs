@@ -225,6 +225,9 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		void ResetStallDeadline() =>
 			_deadlineTicks = Math.Min(Stopwatch.GetTimestamp() + _timeoutTicks, _positionDeadlineTicks);
 
+		/// <summary>Whether the last position ran into a time limit. The next one would most likely do so too.</summary>
+		internal bool RanOutOfTime => Stopwatch.GetTimestamp() > _deadlineTicks;
+
 		public bool TryDecodeFrame(out AVFrame frame, TimeSpan position) {
 			// Fresh timeout budget per position — see the constructor note. A retry below shares it.
 			_positionDeadlineTicks = Stopwatch.GetTimestamp() + _positionTimeoutTicks;

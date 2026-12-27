@@ -497,6 +497,7 @@ namespace VDF.Core {
 				Logger.Instance.Info(T("Log.FinishedScanForDuplicates", SearchTimer.Elapsed));
 				await Task.Run(DropSecondPathsToOneFile);
 				LogGroupStatistics();
+				MarkIncompleteFiles();
 				Logger.Instance.Info(T("Log.HighlightingBestResults"));
 				HighlightBestMatches();
 				// Save before signaling completion — see the matching comments in StartSearch.
@@ -740,6 +741,20 @@ namespace VDF.Core {
 		internal static bool SkipsFailedSampling(FileEntry entry, bool alwaysRetryFailedSampling) =>
 			entry.Flags.Has(EntryFlags.ThumbnailError) && !alwaysRetryFailedSampling &&
 			(entry.Flags.Has(EntryFlags.SamplingFailed) || FfmpegEngine.UseNativeBinding);
+
+		/// <summary>
+		/// Forgets where a video could not be read, so that the scan tries those positions once more
+		/// (<see cref="Settings.AlwaysRetryFailedSampling"/>). A file that is gone keeps the gaps: they
+		/// tell that its other frames are all there will be.
+		/// </summary>
+		void ForgetUnreadablePositions(FileEntry entry) {
+			if (entry.IsImage || entry.mediaInfo == null || entry.grayBytes == null)
+				return;
+			List<double> gaps = positionList.Select(p => GetGrayBytesIndex(entry, p))
+				.Where(p => entry.grayBytes.TryGetValue(p, out byte[]? gray) && gray == null).ToList();
+			if (gaps.Count > 0 && File.Exists(entry.Path))
+				gaps.ForEach(p => entry.grayBytes.Remove(p));
+		}
 
 		/// <summary>
 		/// The file has all its frames, which settles whatever was held against it before. The marks
@@ -1162,17 +1177,27 @@ namespace VDF.Core {
 						bool lacksExactLength = !entry.IsImage && entry.mediaInfo is { ExactDuration: null } &&
 							(resampleVideo || IsInIncludeScope(entry));
 
+						if (Settings.AlwaysRetryFailedSampling)
+							ForgetUnreadablePositions(entry);
+
 						if (Settings.IncludeMissingFiles && entry.grayBytes?.Count > 0 &&
 							(!resampleVideo || !File.Exists(entry.Path))) {
 							bool hasAllInformation = entry.IsImage && HasUsableCachedGray(entry, 0);
 							if (!entry.IsImage) {
 								hasAllInformation = true;
+								int readable = 0;
 								for (int i = 0; i < positionList.Count; i++) {
-									if (HasUsableCachedGray(entry, GetGrayBytesIndex(entry, positionList[i])))
+									double position = GetGrayBytesIndex(entry, positionList[i]);
+									if (HasUsableCachedGray(entry, position)) {
+										if (entry.grayBytes[position] != null)
+											readable++;
 										continue;
+									}
 									hasAllInformation = false;
 									break;
 								}
+								if (readable < FileEntry.RequiredFrames(positionList.Count))
+									hasAllInformation = false; // left to the sampler below, which says so
 							}
 							// A gray-complete entry may still need embedding backfill — but only
 							// when the file is actually readable; tombstones (deleted files kept
@@ -1472,7 +1497,7 @@ namespace VDF.Core {
 	// Mirrored compare snapshots for the group-membership checks and the comparison across full
 		// seconds, built once per entry and compare run (see GetGroupingFlip), and released when
 		// the compare ends.
-		readonly ConcurrentDictionary<FileEntry, (byte[]?[] Gray, ulong[]? PHashes)> groupingFlips =
+		readonly ConcurrentDictionary<FileEntry, (byte[]?[] Gray, ulong?[]? PHashes)> groupingFlips =
 			new(ReferenceEqualityComparer.Instance);
 
 		/// <summary>
@@ -1481,9 +1506,11 @@ namespace VDF.Core {
 		/// two orientations the pair search tries. Checking the normal orientation only kept a
 		/// mirrored copy out of a group whose representative is the original, and the daisy-chain
 		/// validation then split the original away from its mirrored copies.
+		/// Copies that are damaged in different places can have too little in common to be compared.
+		/// That does not speak against a group in which both of them match another file.
 		/// </summary>
 		internal bool IsDuplicateForGrouping(FileEntry a, FileEntry b) {
-			if (CheckIfDuplicate(a, null, null, b, out _))
+			if (CheckIfDuplicate(a, null, null, b, out _) || ShareTooFewFrames(a, b))
 				return true;
 			if (!Settings.CompareHorizontallyFlipped || a.compareGray == null)
 				return false;
@@ -1491,7 +1518,25 @@ namespace VDF.Core {
 			return CheckIfDuplicate(a, flipped.Gray, flipped.PHashes, b, out _);
 		}
 
-		(byte[]?[] Gray, ulong[]? PHashes) GetGroupingFlip(FileEntry entry) => groupingFlips.GetOrAdd(entry, e => {
+		static bool ShareTooFewFrames(FileEntry a, FileEntry b) {
+			byte[]?[] grayA = a.compareGray!, grayB = b.compareGray!;
+			int shared = 0;
+			for (int j = 0; j < grayA.Length; j++)
+				if (grayA[j] != null && grayB[j] != null)
+					shared++;
+			return shared < FileEntry.RequiredFrames(grayA.Length);
+		}
+
+		/// <summary>
+		/// The one that can be read at more of the sampled moments, <paramref name="a"/> on a tie. It represents
+		/// their group: a damaged file can match two different videos, for example by the same opening titles.
+		/// </summary>
+		static FileEntry MoreComplete(FileEntry a, FileEntry b) {
+			static int ReadableFrames(FileEntry entry) => entry.compareGray!.Count(gray => gray != null);
+			return ReadableFrames(b) > ReadableFrames(a) ? b : a;
+		}
+
+		(byte[]?[] Gray, ulong?[]? PHashes) GetGroupingFlip(FileEntry entry) => groupingFlips.GetOrAdd(entry, e => {
 			byte[]?[] gray = CreateFlippedGrayBytes(e);
 			return (gray, Settings.UsePHashing || Settings.CombineGrayscaleAndPHash ? ComputePHashesFromGray(gray) : null);
 		});
@@ -1665,19 +1710,21 @@ namespace VDF.Core {
 			for (int j = 0; j < source.Length; j++)
 				// FlipGrayScale derives the side length from the array, so it handles both
 				// current 32x32 data and 16x16 data from legacy (DbVersion < 2) databases.
-				flipped[j] = GrayBytesUtils.FlipGrayScale(source[j]!);
+				flipped[j] = source[j] is { } gray ? GrayBytesUtils.FlipGrayScale(gray) : null;
 			return flipped;
 		}
 
 		// For the flip path this runs once per entry before its pair loop — never per
-		// pair, the DCT is far too expensive for the per-pair hot path. Null when any
-		// position cannot be hashed (legacy 16x16 data): pHash checks using the result
-		// are skipped for that entry.
-		internal static ulong[]? ComputePHashesFromGray(byte[]?[] grayBytes) {
-			var phashes = new ulong[grayBytes.Length];
+		// pair, the DCT is far too expensive for the per-pair hot path. Unreadable frames
+		// have no hash. Null when any other frame cannot be hashed (legacy 16x16 data):
+		// pHash checks using the result are skipped for that entry.
+		internal static ulong?[]? ComputePHashesFromGray(byte[]?[] grayBytes) {
+			var phashes = new ulong?[grayBytes.Length];
 			for (int j = 0; j < grayBytes.Length; j++) {
 				byte[]? gray = grayBytes[j];
-				if (gray == null || gray.Length != GrayBytesUtils.Side * GrayBytesUtils.Side)
+				if (gray == null)
+					continue;
+				if (gray.Length != GrayBytesUtils.Side * GrayBytesUtils.Side)
 					return null;
 				phashes[j] = pHash.PerceptualHash.ComputePHashFromGray32x32(gray);
 			}
@@ -1798,13 +1845,19 @@ namespace VDF.Core {
 			return true;
 		}
 
-		/// <summary>The gray frames and pHashes of <see cref="TryBuildCompareSnapshot"/> for a video.</summary>
+		/// <summary>
+		/// The gray frames and pHashes of <see cref="TryBuildCompareSnapshot"/> for a video, null at the
+		/// positions that cannot be read; false when that leaves too few (<see cref="FileEntry.RequiredFrames"/>).
+		/// </summary>
 		bool TryBuildVideoSnapshot(FileEntry entry, List<float> positions, bool usePHashing) {
 			var gray = new byte[]?[positions.Count];
+			int readable = 0;
 			for (int j = 0; j < positions.Count; j++) {
 				double idx = GetGrayBytesIndex(entry, positions[j]);
-				if (!entry.grayBytes.TryGetValue(idx, out byte[]? data) || data == null)
+				if (!entry.grayBytes.TryGetValue(idx, out byte[]? data))
 					return false;
+				if (data == null)
+					continue;
 				// Legacy 16x16 data from a migrated database: comparing it against a modern
 				// 32x32 frame crashed the whole scan inside PercentageDifference (#881).
 				// GatherInfos heals these by resampling; anything still wrong-sized here
@@ -1812,11 +1865,16 @@ namespace VDF.Core {
 				if (data.Length != GrayBytesUtils.Side * GrayBytesUtils.Side)
 					return false;
 				gray[j] = data;
+				readable++;
 			}
+			if (readable < FileEntry.RequiredFrames(positions.Count))
+				return false;
 
 			if (usePHashing) {
-				var phashes = new ulong[positions.Count];
+				var phashes = new ulong?[positions.Count];
 				for (int j = 0; j < positions.Count; j++) {
+					if (gray[j] == null)
+						continue;
 					double idx = GetGrayBytesIndex(entry, positions[j]);
 					if (entry.PHashes.TryGetValue(idx, out ulong? cached) && cached.HasValue) {
 						phashes[j] = cached.Value;
@@ -1878,14 +1936,13 @@ namespace VDF.Core {
 				sum += AI.EmbeddingMath.CosineSimilarity(x, y);
 				count++;
 			}
-			int requiredPositions = Math.Max(1, (n + 1) / 2);
-			return count < requiredPositions ? -1f : sum / count;
+			return count < FileEntry.RequiredFrames(n) ? -1f : sum / count;
 		}
 
-		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong[]? overridePHashes, FileEntry compItem, out float difference) =>
+		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference) =>
 			CheckIfDuplicate(entry, overrideGray, overridePHashes, compItem, out difference, out _, out _);
 
-		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong[]? overridePHashes, FileEntry compItem, out float difference, out bool aiMatched) =>
+		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference, out bool aiMatched) =>
 			CheckIfDuplicate(entry, overrideGray, overridePHashes, compItem, out difference, out aiMatched, out _);
 
 		/// <summary>
@@ -1899,7 +1956,7 @@ namespace VDF.Core {
 		/// <paramref name="algorithms"/> reports which classic algorithm(s) matched;
 		/// it is only populated by the combined grayscale+pHash mode (#842).
 		/// </summary>
-		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong[]? overridePHashes, FileEntry compItem, out float difference, out bool aiMatched, out DuplicateFlags algorithms) {
+		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference, out bool aiMatched, out DuplicateFlags algorithms) {
 			aiMatched = false;
 			if (CheckIfDuplicateClassic(entry, overrideGray, overridePHashes, compItem, out difference, out algorithms))
 				return true;
@@ -1913,7 +1970,7 @@ namespace VDF.Core {
 			return true;
 		}
 
-		bool CheckIfDuplicateClassic(FileEntry entry, byte[]?[]? overrideGray, ulong[]? overridePHashes, FileEntry compItem, out float difference, out DuplicateFlags algorithms) {
+		bool CheckIfDuplicateClassic(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference, out DuplicateFlags algorithms) {
 			byte[]?[] grayBytes = overrideGray ?? entry.compareGray!;
 			bool ignoreBlackPixels = Settings.IgnoreBlackPixels;
 			bool ignoreWhitePixels = Settings.IgnoreWhitePixels;
@@ -1921,9 +1978,9 @@ namespace VDF.Core {
 			difference = 1f;
 
 			if (entry.IsImage) {
-				difference = ignoreBlackPixels || ignoreWhitePixels ?
-								GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(grayBytes[0]!, compItem.compareGray![0]!, ignoreBlackPixels, ignoreWhitePixels) :
-								GrayBytesUtils.PercentageDifference(grayBytes[0]!, compItem.compareGray![0]!);
+				FrameDifference image = default;
+				image.Add(grayBytes[0]!, compItem.compareGray![0]!, ignoreBlackPixels, ignoreWhitePixels);
+				difference = image.Value;
 				bool isImageDuplicate = difference <= 1.0f - Settings.Percent / 100f;
 				// Images always compare by grayscale (single frame; the pHash quorum has
 				// nothing to vote over) — in combined mode the badge says so honestly.
@@ -1956,7 +2013,7 @@ namespace VDF.Core {
 			return TryCompareGrayVideos(grayBytes, compItem, ignoreBlackPixels, ignoreWhitePixels, out difference);
 		}
 
-		bool TryComparePHashes(ulong[]? phashes, ulong[]? phashesComp, out float difference) {
+		bool TryComparePHashes(ulong?[]? phashes, ulong?[]? phashesComp, out float difference) {
 			difference = 1f;
 			float differenceLimitpHash = Settings.Percent / 100f;
 
@@ -1971,16 +2028,13 @@ namespace VDF.Core {
 			// Comparing only one position made a single coincidental frame (black
 			// intro, title card) enough to report two unrelated videos as
 			// duplicates — and a single divergent frame enough to miss real ones.
-			int sampleCount = Math.Min(phashes.Length, phashesComp.Length);
-			if (sampleCount == 0)
+			// Positions that one of the videos cannot be read at do not count.
+			int positions = Math.Min(phashes.Length, phashesComp.Length);
+			if (positions == 0)
 				return false;
-			// requiredMatches is the same for every pair in a scan; the compare phase
-			// precomputes it (matchingRequiredSampleMatches). Direct/diagnostic callers
-			// leave it null and compute locally.
-			int requiredMatches = matchingRequiredSampleMatches is int precomputed && sampleCount == positionList.Count
-				? precomputed
-				: Math.Max(1, (int)Math.Ceiling(sampleCount * Math.Clamp(Settings.PHashRequiredMatchingSampleRatio, 0.01f, 1f)));
-			int matches = 0;
+			int sampleCount = positions, requiredSamples = FileEntry.RequiredFrames(positions);
+			int requiredMatches = GetRequiredSampleMatches(sampleCount);
+			int matches = 0, compared = 0;
 			// Mean dissimilarity over ALL sampled positions, not just the matching ones:
 			// dividing both orientations by the same sampleCount keeps the normal and
 			// flipped `difference` values comparable for the flip-vs-normal selection in
@@ -1988,12 +2042,19 @@ namespace VDF.Core {
 			// behind the high average of the few frames that happened to pass.
 			float pHashDiffSum = 0f;
 
-			for (int j = 0; j < sampleCount; j++) {
-				bool pass = pHash.PHashCompare.IsDuplicateByPercent(phashes[j], phashesComp[j], out float similarity, differenceLimitpHash, strict: true);
+			for (int j = 0; j < positions; j++) {
+				if (phashes[j] is not { } hash || phashesComp[j] is not { } hashComp) {
+					if (--sampleCount < requiredSamples)
+						return false;
+					requiredMatches = GetRequiredSampleMatches(sampleCount);
+					continue;
+				}
+				bool pass = pHash.PHashCompare.IsDuplicateByPercent(hash, hashComp, out float similarity, differenceLimitpHash, strict: true);
 				pHashDiffSum += 1f - similarity;
+				compared++;
 				if (pass)
 					matches++;
-				else if (matches + (sampleCount - j - 1) < requiredMatches)
+				else if (matches + (sampleCount - compared) < requiredMatches)
 					return false; // quorum unreachable — skip the remaining samples
 			}
 			if (matches < requiredMatches)
@@ -2003,21 +2064,37 @@ namespace VDF.Core {
 			return !float.IsNaN(difference);
 		}
 
+		/// <summary>
+		/// How many of this many compared positions must match by pHash. The number for all positions is the
+		/// same for every pair in a scan; the compare phase precomputes it (matchingRequiredSampleMatches).
+		/// Direct/diagnostic callers leave it null and compute locally.
+		/// </summary>
+		int GetRequiredSampleMatches(int sampleCount) =>
+			matchingRequiredSampleMatches is int precomputed && sampleCount == positionList.Count
+				? precomputed
+				: Math.Max(1, (int)Math.Ceiling(sampleCount * Math.Clamp(Settings.PHashRequiredMatchingSampleRatio, 0.01f, 1f)));
+
 		bool TryCompareGrayVideos(byte[]?[] grayBytes, FileEntry compItem, bool ignoreBlackPixels, bool ignoreWhitePixels, out float difference) {
 			difference = 1f;
 			byte[]?[] compGray = compItem.compareGray!;
-			float differenceLimit = (1.0f - Settings.Percent / 100f) * grayBytes.Length;
-			float diffSum = 0;
+			float differenceLimit = 1.0f - Settings.Percent / 100f;
+			int allowedGaps = grayBytes.Length - FileEntry.RequiredFrames(grayBytes.Length);
+			FrameDifference video = default;
 			for (int j = 0; j < grayBytes.Length; j++) {
-				diffSum += ignoreBlackPixels || ignoreWhitePixels ?
-							GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(
-								grayBytes[j]!, compGray[j]!, ignoreBlackPixels, ignoreWhitePixels) :
-							GrayBytesUtils.PercentageDifference(grayBytes[j]!, compGray[j]!);
-				if (diffSum > differenceLimit) // already exceeding maximum tolerated diff -> exit early
+				if (grayBytes[j] is not { } frame || compGray[j] is not { } compFrame) {
+					if (--allowedGaps < 0)
+						return false;
+					continue;
+				}
+				video.Add(frame, compFrame, ignoreBlackPixels, ignoreWhitePixels);
+				if (video.LowestWith(framesLeft: grayBytes.Length - j - 1) > differenceLimit) // the remaining frames cannot make up for it
 					return false;
 			}
-			difference = diffSum / grayBytes.Length;
-			return !float.IsNaN(difference);
+			float result = video.Value;
+			if (!(result <= differenceLimit)) // also when there was nothing to compare (NaN)
+				return false;
+			difference = result;
+			return true;
 		}
 
 		internal void ScanForDuplicates() {
@@ -2082,9 +2159,9 @@ namespace VDF.Core {
 			string matchingAlgorithm = Settings.CombineGrayscaleAndPHash ? "grayscale+pHash" : Settings.UsePHashing ? "pHash" : "grayscale";
 			Logger.Instance.Info($"Matching settings: algorithm={matchingAlgorithm}, threshold={Settings.Percent}%, ignore black pixels={(Settings.IgnoreBlackPixels ? "on" : "off")}, ignore white pixels={(Settings.IgnoreWhitePixels ? "on" : "off")}, flipped compare={(Settings.CompareHorizontallyFlipped ? "on" : "off")}, AI matching={(Settings.UseAiMatching ? "on" : "off")}");
 			// Precompute the pHash quorum threshold once for the whole phase (see field note).
-			matchingRequiredSampleMatches = usePHashing
-				? Math.Max(1, (int)Math.Ceiling(positionList.Count * Math.Clamp(Settings.PHashRequiredMatchingSampleRatio, 0.01f, 1f)))
-				: null;
+			matchingRequiredSampleMatches = null;
+			if (usePHashing)
+				matchingRequiredSampleMatches = GetRequiredSampleMatches(positionList.Count);
 			int matchingParallelism = MatchingParallelDegree;
 			Logger.Instance.Info($"Matching concurrency: {matchingParallelism} worker(s) on {Environment.ProcessorCount} logical processor(s) (configured: matching={Settings.MatchingMaxDegreeOfParallelism}, media reads={Settings.MaxDegreeOfParallelism})");
 
@@ -2131,9 +2208,7 @@ namespace VDF.Core {
 							// of each group is similar to the other group's representative.
 							// This prevents daisy-chain merging where a single bridging
 							// pair pulls two unrelated groups together.
-							if (groupRepresentatives.TryGetValue(existingBase.GroupId, out var repBase) &&
-								groupRepresentatives.TryGetValue(existingComp.GroupId, out var repComp) &&
-								!IsDuplicateForGrouping(repBase, repComp)) {
+							if (!IsDuplicateForGrouping(groupRepresentatives[existingBase.GroupId], groupRepresentatives[existingComp.GroupId])) {
 								mergesBlocked++;
 								return; // Representatives aren't similar — don't merge.
 							}
@@ -2144,31 +2219,34 @@ namespace VDF.Core {
 								baseMembers.Add(dup);
 							}
 							groupMembers.Remove(groupID);
-							// Keep the representative of the absorbing group; remove the merged one.
+							// Keep one representative, that of the absorbing group unless the other is more complete.
+							groupRepresentatives[existingBase.GroupId] = MoreComplete(groupRepresentatives[existingBase.GroupId], groupRepresentatives[groupID]);
 							groupRepresentatives.Remove(groupID);
 						}
 					}
 					else if (foundBase) {
 						// New item joining an existing group — verify it matches the representative.
-						if (groupRepresentatives.TryGetValue(existingBase!.GroupId, out var rep) &&
-							!IsDuplicateForGrouping(rep, compItem)) {
+						FileEntry rep = groupRepresentatives[existingBase!.GroupId];
+						if (!IsDuplicateForGrouping(rep, compItem)) {
 							mergesBlocked++;
 							return;
 						}
-						var newItem = new DuplicateItem(compItem, difference, existingBase!.GroupId, flags);
+						var newItem = new DuplicateItem(compItem, difference, existingBase.GroupId, flags);
 						if (duplicateDict.TryAdd(compItem.Path, newItem))
 							groupMembers[existingBase.GroupId].Add(newItem);
+						groupRepresentatives[existingBase.GroupId] = MoreComplete(rep, compItem);
 					}
 					else if (foundComp) {
 						// New item joining an existing group — verify it matches the representative.
-						if (groupRepresentatives.TryGetValue(existingComp!.GroupId, out var rep) &&
-							!IsDuplicateForGrouping(rep, entry)) {
+						FileEntry rep = groupRepresentatives[existingComp!.GroupId];
+						if (!IsDuplicateForGrouping(rep, entry)) {
 							mergesBlocked++;
 							return;
 						}
-						var newItem = new DuplicateItem(entry, difference, existingComp!.GroupId, flags);
+						var newItem = new DuplicateItem(entry, difference, existingComp.GroupId, flags);
 						if (duplicateDict.TryAdd(entry.Path, newItem))
 							groupMembers[existingComp.GroupId].Add(newItem);
+						groupRepresentatives[existingComp.GroupId] = MoreComplete(rep, entry);
 					}
 					else {
 						var groupId = Guid.NewGuid();
@@ -2177,12 +2255,12 @@ namespace VDF.Core {
 						duplicateDict.TryAdd(compItem.Path, compDup);
 						duplicateDict.TryAdd(entry.Path, entryDup);
 						groupMembers[groupId] = new List<DuplicateItem> { compDup, entryDup };
-						groupRepresentatives[groupId] = entry;
+						groupRepresentatives[groupId] = MoreComplete(entry, compItem);
 					}
 				}
 			}
 
-			bool TryCheckDuplicate(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong[]? flippedPHashes, out float difference, out DuplicateFlags flags) {
+			bool TryCheckDuplicate(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong?[]? flippedPHashes, out float difference, out DuplicateFlags flags) {
 				flags = DuplicateFlags.None;
 				difference = 0;
 				bool isDuplicate = CheckIfDuplicate(entry, null, null, compItem, out difference, out bool aiMatched, out DuplicateFlags algorithms);
@@ -2211,7 +2289,7 @@ namespace VDF.Core {
 			// the JIT's inline budget, so without the hint every compare loop pays a call with
 			// spilled arguments per candidate pair (measurable in pHash-only mode).
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			void ComparePair(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong[]? flippedPHashes, double entryDurationSeconds, double entryToleranceSeconds) {
+			void ComparePair(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong?[]? flippedPHashes, double entryDurationSeconds, double entryToleranceSeconds) {
 				if (!entry.IsImage) {
 					if (entry.SamplingMode != compItem.SamplingMode)
 						return;
@@ -2250,7 +2328,7 @@ namespace VDF.Core {
 					return; // canceled while paused — the parallel loop's token ends the iteration
 
 				byte[]?[]? flippedGrayBytes = null;
-				ulong[]? flippedPHashes = null;
+				ulong?[]? flippedPHashes = null;
 				double entryDurationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
 				double entryToleranceSeconds = GetDurationToleranceSeconds(entryDurationSeconds);
 
@@ -2310,7 +2388,7 @@ namespace VDF.Core {
 
 					var entry = videoEntries[i];
 					byte[]?[]? flippedGrayBytes = null;
-					ulong[]? flippedPHashes = null;
+					ulong?[]? flippedPHashes = null;
 					double entryDurationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
 					double entryToleranceSeconds = GetDurationToleranceSeconds(entryDurationSeconds);
 
@@ -3302,6 +3380,35 @@ namespace VDF.Core {
 			positionList.AddRange(BuildSamplePositions(Settings.ThumbnailCount));
 		}
 
+		/// <summary>
+		/// One thumbnail per sampled position of a video. A position that cannot be read gets an empty entry,
+		/// so that the files of a group still show the same moments side by side. When none can be read, the
+		/// placeholder is all there is, and <see cref="DuplicateItem.ThumbnailWidth"/> is 0.
+		/// </summary>
+		(List<byte[]> Images, List<TimeSpan> Timestamps) ExtractVideoThumbnails(DuplicateItem entry, int maxDim) {
+			var images = new List<byte[]>(positionList.Count);
+			var timestamps = new List<TimeSpan>(positionList.Count);
+			int failed = 0;
+			foreach (float position in positionList) {
+				var timestamp = TimeSpan.FromSeconds(entry.Duration.TotalSeconds * position);
+				byte[]? image = FfmpegEngine.ExtractThumbnailJpeg(entry.Path, timestamp, maxDim, Settings.ExtendedFFToolsLogging);
+				if (image == null || image.Length == 0) {
+					failed++;
+					Logger.Instance.Warn($"Failed extracting thumbnail at {timestamp} for '{entry.Path}', skipping that position.");
+				}
+				images.Add(image ?? []);
+				timestamps.Add(timestamp);
+			}
+			entry.ThumbnailWidth = failed < positionList.Count ? maxDim : 0;
+			if (failed == positionList.Count) {
+				Logger.Instance.Warn($"Using placeholder for '{entry.Path}' — all {positionList.Count} sample position(s) failed.");
+				return NoThumbnailImage != null ? ([NoThumbnailImage], [TimeSpan.Zero]) : ([], []);
+			}
+			if (failed > 0)
+				Logger.Instance.Warn($"Loaded {positionList.Count - failed}/{positionList.Count} thumbnail(s) for '{entry.Path}' ({failed} position(s) failed).");
+			return (images, timestamps);
+		}
+
 		public async Task RetrieveThumbnailsForItems(IEnumerable<DuplicateItem> items) {
 			// Explicit reloads also refresh thumbnails whose extraction width is below the
 			// current setting (issue #777); the automatic post-scan pass does not.
@@ -3347,36 +3454,11 @@ namespace VDF.Core {
 						Interlocked.Increment(ref loaded);
 					}
 					else {
-						list = new List<byte[]>(positionList.Count);
-						timeStamps = new List<TimeSpan>(positionList.Count);
-						int failedPositions = 0;
-						for (int j = 0; j < positionList.Count; j++) {
-							var timestamp = TimeSpan.FromSeconds(entry.Duration.TotalSeconds * positionList[j]);
-							var b = FfmpegEngine.ExtractThumbnailJpeg(entry.Path, timestamp, maxDim, Settings.ExtendedFFToolsLogging);
-							if (b == null || b.Length == 0) {
-								failedPositions++;
-								Logger.Instance.Warn($"Failed extracting thumbnail at {timestamp} for '{entry.Path}', skipping that position.");
-								continue;
-							}
-							list.Add(b);
-							timeStamps.Add(timestamp);
-						}
-						if (list.Count == 0 && NoThumbnailImage != null) {
-							list.Add(NoThumbnailImage);
-							timeStamps.Add(TimeSpan.Zero);
-							entry.ThumbnailWidth = 0;
-							Logger.Instance.Warn($"Using placeholder for '{entry.Path}' — all {positionList.Count} sample position(s) failed.");
+						(list, timeStamps) = ExtractVideoThumbnails(entry, maxDim);
+						if (entry.ThumbnailWidth > 0)
+							Interlocked.Increment(ref loaded);
+						else
 							Interlocked.Increment(ref placeholders);
-						}
-						else if (list.Count > 0 && failedPositions > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Logger.Instance.Warn($"Loaded {list.Count}/{positionList.Count} thumbnail(s) for '{entry.Path}' ({failedPositions} position(s) failed).");
-							Interlocked.Increment(ref loaded);
-						}
-						else if (list.Count > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Interlocked.Increment(ref loaded);
-						}
 					}
 					Debug.Assert(timeStamps != null);
 					entry.SetThumbnails(list ?? (NoThumbnailImage != null ? new() { NoThumbnailImage } : new()), timeStamps!);
@@ -3439,36 +3521,11 @@ namespace VDF.Core {
 						Interlocked.Increment(ref loaded);
 					}
 					else {
-						list = new List<byte[]>(positionList.Count);
-						timeStamps = new List<TimeSpan>(positionList.Count);
-						int failedPositions = 0;
-						for (int j = 0; j < positionList.Count; j++) {
-							var timestamp = TimeSpan.FromSeconds(entry.Duration.TotalSeconds * positionList[j]);
-							var b = FfmpegEngine.ExtractThumbnailJpeg(entry.Path, timestamp, maxDim, Settings.ExtendedFFToolsLogging);
-							if (b == null || b.Length == 0) {
-								failedPositions++;
-								Logger.Instance.Warn($"Failed extracting thumbnail at {timestamp} for '{entry.Path}', skipping that position.");
-								continue;
-							}
-							list.Add(b);
-							timeStamps.Add(timestamp);
-						}
-						if (list.Count == 0 && NoThumbnailImage != null) {
-							list.Add(NoThumbnailImage);
-							timeStamps.Add(TimeSpan.Zero);
-							entry.ThumbnailWidth = 0;
-							Logger.Instance.Warn($"Using placeholder for '{entry.Path}' — all {positionList.Count} sample position(s) failed.");
+						(list, timeStamps) = ExtractVideoThumbnails(entry, maxDim);
+						if (entry.ThumbnailWidth > 0)
+							Interlocked.Increment(ref loaded);
+						else
 							Interlocked.Increment(ref placeholders);
-						}
-						else if (list.Count > 0 && failedPositions > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Logger.Instance.Warn($"Loaded {list.Count}/{positionList.Count} thumbnail(s) for '{entry.Path}' ({failedPositions} position(s) failed).");
-							Interlocked.Increment(ref loaded);
-						}
-						else if (list.Count > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Interlocked.Increment(ref loaded);
-						}
 					}
 					Debug.Assert(timeStamps != null);
 					entry.SetThumbnails(list ?? (NoThumbnailImage != null ? new() { NoThumbnailImage } : new()), timeStamps!);
@@ -3602,13 +3659,28 @@ namespace VDF.Core {
 			}
 		}
 
+		/// <summary>
+		/// Marks the results whose file could not be read at every sampled moment, or at none when it was
+		/// matched by its sound alone (<see cref="DuplicateFlags.Incomplete"/>).
+		/// </summary>
+		internal void MarkIncompleteFiles() {
+			foreach (DuplicateItem item in Duplicates) {
+				if (item.IsImage || !DatabaseUtils.Database.TryGetValue(FileEntry.CreateLookupKey(item.Path), out FileEntry? entry))
+					continue;
+				if (entry.Flags.Has(EntryFlags.ThumbnailError) ||
+					positionList.Any(p => entry.grayBytes.TryGetValue(GetGrayBytesIndex(entry, p), out byte[]? gray) && gray == null))
+					item.Flags |= DuplicateFlags.Incomplete;
+			}
+		}
+
 		internal void HighlightBestMatches() {
 			// One pass per group: find the best value per metric and mark every item
 			// that ties it. Equivalent to the previous sort-and-walk-ties logic, but
 			// without re-filtering the whole duplicate set per item and re-sorting per
 			// metric, which was quadratic in the number of results.
 			foreach (var group in Duplicates.GroupBy(d => d.GroupId)) {
-				List<DuplicateItem> items = group.ToList();
+				// What the header of a damaged file promises is no best value while a complete copy is there.
+				IList<DuplicateItem> items = QualityRanker.PreferComplete(group.ToList(), d => d);
 				// Groups are homogeneous: images are only ever compared with images.
 				bool isImage = items[0].IsImage;
 

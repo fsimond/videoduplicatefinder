@@ -22,11 +22,13 @@ namespace VDF.Core.Utils {
 		/// <summary>
 		/// The member of a group to keep when the others are to be deleted: the one <paramref name="pick"/> prefers
 		/// among those that are on disk. A better copy that is gone, or whose drive is not connected, is no reason to
-		/// delete the last one there is. When the group also contains partial clips, only a full-length member is kept.
+		/// delete the last one there is. When the group also contains partial clips, only a full-length member is kept,
+		/// and one that is damaged only when there is no other (<see cref="PreferComplete"/>).
 		/// </summary>
 		/// <returns>
-		/// Null when files are left but none of them can take the place of the others, which are partial clips then: leave
-		/// the group alone. When no file is left there is nothing to lose, and the result is the preferred entry.
+		/// Null when files are left but none of them can take the place of the others, or only a damaged one could take
+		/// the place of clips that are not: leave the group alone. When no file is left there is nothing to lose, and the
+		/// result is the preferred entry.
 		/// </returns>
 		public static T? PickAvailable<T>(IList<T> items, Func<T, DuplicateItem> itemInfo, Func<IList<T>, T> pick,
 			Func<string, bool>? exists = null) where T : class {
@@ -35,13 +37,25 @@ namespace VDF.Core.Utils {
 			bool IsOnDisk(T item) => exists(itemInfo(item).Path);
 
 			IList<T> candidates = items.Any(IsClip) && !items.All(IsClip) ? items.Where(item => !IsClip(item)).ToList() : items;
-			T best = pick(candidates);
-			if (IsOnDisk(best))
-				return best;
-			var available = candidates.Where(IsOnDisk).ToList();
-			if (available.Count > 0)
-				return pick(available);
-			return items.Any(IsOnDisk) ? null : best;
+			T best = pick(PreferComplete(candidates, itemInfo));
+			if (!IsOnDisk(best)) {
+				var available = candidates.Where(IsOnDisk).ToList();
+				if (available.Count == 0)
+					return items.Any(IsOnDisk) ? null : best;
+				best = pick(PreferComplete(available, itemInfo));
+			}
+			if (itemInfo(best).IsIncomplete && items.Any(item => !itemInfo(item).IsIncomplete && IsOnDisk(item)))
+				return null;
+			return best;
+		}
+
+		/// <summary>
+		/// The members of a group that can be read completely (<see cref="DuplicateFlags.Incomplete"/>), or all of them
+		/// when none can. Only among these does quality decide which one is best.
+		/// </summary>
+		public static IList<T> PreferComplete<T>(IList<T> items, Func<T, DuplicateItem> itemInfo) {
+			var complete = items.Where(item => !itemInfo(item).IsIncomplete).ToList();
+			return complete.Count > 0 ? complete : items;
 		}
 
 		public sealed class Criterion<T> {

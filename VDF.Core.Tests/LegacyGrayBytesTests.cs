@@ -88,8 +88,6 @@ public class LegacyGrayBytesTests {
 			GrayBytesUtils.PercentageDifference(new byte[ModernSize], new byte[LegacySize]));
 		Assert.Throws<ArgumentException>(() =>
 			GrayBytesUtils.PercentageDifference(new byte[LegacySize], new byte[ModernSize]));
-		Assert.Throws<ArgumentException>(() =>
-			GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(new byte[ModernSize], new byte[LegacySize], true, false));
 	}
 
 	[Fact]

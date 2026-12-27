@@ -123,8 +123,11 @@ namespace VDF.GUI.ViewModels {
 
 		internal static void ApplySizePreference(IEnumerable<DuplicateItemVM> items, bool preferLarger) {
 			foreach (var group in items.GroupBy(d => d.ItemInfo.GroupId)) {
-				long best = preferLarger ? group.Max(d => d.ItemInfo.SizeLong) : group.Min(d => d.ItemInfo.SizeLong);
 				foreach (var d in group)
+					d.ItemInfo.IsBestSize = false;
+				var candidates = VDF.Core.Utils.QualityRanker.PreferComplete(group.ToList(), d => d.ItemInfo);
+				long best = preferLarger ? candidates.Max(d => d.ItemInfo.SizeLong) : candidates.Min(d => d.ItemInfo.SizeLong);
+				foreach (var d in candidates)
 					d.ItemInfo.IsBestSize = d.ItemInfo.SizeLong == best;
 			}
 		}

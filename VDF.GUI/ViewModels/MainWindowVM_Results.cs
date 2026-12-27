@@ -112,6 +112,17 @@ namespace VDF.GUI.ViewModels {
 				? App.Lang["Results.Row.BestTipTied"]
 				: string.Format(App.Lang["Results.Row.BestTip"], App.Lang[$"QualityCriteria.{decidedBy.Name}"]);
 
+		/// <summary>The BEST member of a group and the reason: quality decides among the complete files if there are any.</summary>
+		internal static (DuplicateItemVM Best, string Tooltip) PickBest(IReadOnlyList<DuplicateItemVM> members,
+			IEnumerable<VDF.Core.Utils.QualityRanker.Criterion<DuplicateItemVM>> criteria) {
+			var candidates = VDF.Core.Utils.QualityRanker.PreferComplete(members.ToList(), d => d.ItemInfo);
+			var (best, decidedBy) = VDF.Core.Utils.QualityRanker.PickKeeperWithReason(candidates, criteria, d => d.ItemInfo.IsImage);
+			if (candidates.Count == members.Count)
+				return (best, BestBadgeTooltip(decidedBy));
+			string incomplete = App.Lang["Results.Row.BestTipIncomplete"];
+			return (best, candidates.Count == 1 ? incomplete : $"{BestBadgeTooltip(decidedBy)} {incomplete}");
+		}
+
 		GroupSummaryFormats BuildGroupSummaryFormats() => new() {
 			GroupTitle = App.Lang["Results.GroupTitle"],
 			Files = App.Lang["Results.Summary.Files"],
@@ -125,6 +136,7 @@ namespace VDF.GUI.ViewModels {
 			Best = App.Lang["Results.Row.Best"],
 			AlreadyDeleted = App.Lang["DupList.AlreadyDeleted"],
 			Offline = App.Lang["DupList.Offline"],
+			Incomplete = App.Lang["DupList.Incomplete"],
 			AiMatched = App.Lang["A11y.Row.AiMatched"],
 			Checked = App.Lang["Comparer.CheckedTag"],
 			LanguagesLine = App.Lang["Results.Details.LanguagesLine"],
@@ -148,11 +160,7 @@ namespace VDF.GUI.ViewModels {
 				BestFirst = SettingsFile.Instance.ResultsBestFirst,
 				CollapsedGroups = collapsedResultsGroups,
 				ExpandedDetails = expandedResultsDetails,
-				PickBest = members => {
-					var (keep, decidedBy) = VDF.Core.Utils.QualityRanker.PickKeeperWithReason(
-						members.ToList(), ActiveQualityCriteria, d => d.ItemInfo.IsImage);
-					return (keep, BestBadgeTooltip(decidedBy));
-				},
+				PickBest = members => PickBest(members, ActiveQualityCriteria),
 				Formats = BuildGroupSummaryFormats(),
 				SpeechWords = BuildRowSpeechWords(),
 			});

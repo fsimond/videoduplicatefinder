@@ -26,5 +26,11 @@ namespace VDF.Core {
 		// group with the same flag, which carries no information.
 		GrayscaleMatched = 8,
 		PHashMatched = 16,
+		/// <summary>
+		/// The video cannot be read at every sampled moment: it is damaged, was not copied or downloaded
+		/// completely, or its picture ends before the sound. The other properties do not show that; they
+		/// come from the header of the file. So a complete copy is always the better one to keep.
+		/// </summary>
+		Incomplete = 32,
 	};
 }

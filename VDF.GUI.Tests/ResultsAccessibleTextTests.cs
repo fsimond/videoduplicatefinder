@@ -48,13 +48,14 @@ public class ResultsAccessibleTextTests {
 	[Fact]
 	public void Item_NamesTheBadgesASightedUserSees() {
 		var info = Video(Path.Combine("v", "a.mp4"));
-		info.Flags |= VDF.Core.DuplicateFlags.AiMatched;
+		info.Flags |= VDF.Core.DuplicateFlags.AiMatched | VDF.Core.DuplicateFlags.Incomplete;
 
 		string text = ResultsAccessibleText.DescribeItem(info, isBest: true, isTombstone: true, isOffline: true,
 			RowSpeechWords.Default, Invariant);
 
 		Assert.Contains(", best", text);
 		Assert.Contains(", AI match", text);
+		Assert.Contains(", incomplete", text);
 		Assert.Contains(", already deleted", text);
 		Assert.Contains(", offline", text);
 	}
@@ -65,6 +66,7 @@ public class ResultsAccessibleTextTests {
 			RowSpeechWords.Default, Invariant);
 
 		Assert.DoesNotContain("best", text);
+		Assert.DoesNotContain("incomplete", text);
 		Assert.DoesNotContain("offline", text);
 		Assert.DoesNotContain("deleted", text);
 	}

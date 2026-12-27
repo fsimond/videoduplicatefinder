@@ -76,10 +76,13 @@ namespace VDF.GUI.ViewModels {
 					// Frame count and grid-layout version ("g2") are keyed for the same reason:
 					// the composite's shape depends on both, so a rescan with a different
 					// thumbnail count must not keep serving the old composite (#834). "g2"
-					// = per-index cell placement with caller-chosen columns.
+					// = per-index cell placement with caller-chosen columns. The number of
+					// moments that could not be read is part of it, because a later scan may
+					// find the file complete.
+					int unreadable = ItemInfo.ImageList.FindAll(image => image.Length == 0).Count;
 					var key = ThumbCacheHelpers.XxHash64Hex(
 						ItemInfo.Path + "|w=" + SettingsFile.Instance.ThumbnailMaxWidth
-						+ "|n=" + frameCount + "|g2");
+						+ "|n=" + frameCount + "|g2" + (unreadable > 0 ? "|unreadable=" + unreadable : string.Empty));
 
 					ThumbCacheHelpers.Provider?.AppendIfMissing(key, stream => {
 						var uiBmp = ImageUtils.JoinImages(ItemInfo.ImageList, stream, gridColumns);
