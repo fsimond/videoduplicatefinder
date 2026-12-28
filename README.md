@@ -31,6 +31,8 @@ In **Settings → Partial Clip Detection**, check **Enable Partial Clip Detectio
 | Require visual confirmation | on | Reject audio matches whose frames at the matched offset don't also look similar. |
 | Min visual similarity (%) | 85 | Minimum frame similarity for the visual confirmation step. |
 
+> **Note:** Similarity alone does not make a match. Two recordings of similar noise are easily 80% alike, and silence equals silence, so a match also has to be clearly closer than unrelated audio of its kind would be. A clip that is only 2–4 seconds long, hardly changes or is mostly silent can be missed for that reason. A minimum audio similarity of 75% finds more of these, and more chance matches.
+
 > **Note:** Partial clip detection requires audio tracks in both files. Videos without audio are skipped — for those, see the visual variant under **AI Matching** below.
 
 ---

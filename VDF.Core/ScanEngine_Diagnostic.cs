@@ -512,28 +512,37 @@ namespace VDF.Core {
 			float simThreshold = (float)Settings.PartialClipSimilarityThreshold;
 			// No minimum here, unlike the scan: the scan's early exit skips every offset below the
 			// threshold and returns (0, 0), which this test reported as the best match (#935).
-			(float similarity, double offsetSec) = SlidingWindowCompare(clip.AudioFingerprint, source.AudioFingerprint);
-			sb.AppendLine($"Best audio match: {formatSimilarity(similarity)} at offset {formatSeconds(offsetSec)} — required: at least {(Settings.PartialClipSimilarityThreshold * 100).ToString("0.#", inv)}%");
-			if (similarity < simThreshold && similarity >= PartialClipNearMissSimilarity) {
-				// The scan's second look at near misses (RecheckNearMisses).
-				sb.AppendLine("Close to the threshold: reading the shorter video's audio again to compare it at sub-second offsets...");
+			var match = AudioClipMatch.Find(clip.AudioFingerprint, source.AudioFingerprint);
+			sb.AppendLine($"Best audio match: {formatSimilarity(match.Similarity)} at offset {formatSeconds(match.OffsetSec)} — required: at least {(Settings.PartialClipSimilarityThreshold * 100).ToString("0.#", inv)}%");
+			if (!match.IsConvincing(simThreshold) && match.IsWorthASecondLook(simThreshold)) {
+				// The scan's second look (RecheckNearMisses).
+				sb.AppendLine("Not convincing yet: reading the shorter video's audio again to compare it at sub-second offsets...");
 				if (extractShiftedFingerprints(clip, CancellationToken.None) is { } shifted) {
-					var (fineSimilarity, fineOffsetSec) = CompareShiftedFingerprints(shifted, source.AudioFingerprint);
-					sb.AppendLine($"Best audio match at a sub-second offset: {formatSimilarity(fineSimilarity)} at offset {formatSeconds(fineOffsetSec)}");
-					if (fineSimilarity > similarity)
-						(similarity, offsetSec) = (fineSimilarity, fineOffsetSec);
+					var fine = CompareShiftedFingerprints(shifted, source.AudioFingerprint);
+					sb.AppendLine($"Best audio match at a sub-second offset: {formatSimilarity(fine.Similarity)} at offset {formatSeconds(fine.OffsetSec)}");
+					if (fine.IsConvincing(simThreshold) || fine.Similarity > match.Similarity)
+						match = fine;
 				}
 				else {
 					sb.AppendLine("The audio could not be read again, so the first result stands.");
 				}
 			}
-			if (similarity < simThreshold) {
+			if (match.Similarity < simThreshold) {
 				sb.AppendLine("FAIL — the audio similarity is below the configured threshold.");
-				failures.Add($"Best partial clip audio similarity is {formatSimilarity(similarity)} but at least {(Settings.PartialClipSimilarityThreshold * 100).ToString("0.#", inv)}% is required.");
-				if (similarity >= PartialClipNearMissSimilarity)
-					hints.Add($"Lower the partial clip audio similarity threshold below {formatSimilarity(similarity)} to catch this pair.");
+				failures.Add($"Best partial clip audio similarity is {formatSimilarity(match.Similarity)} but at least {(Settings.PartialClipSimilarityThreshold * 100).ToString("0.#", inv)}% is required.");
+				if (match.Similarity >= PartialClipNearMissSimilarity && match.IsConvincing(match.Similarity))
+					hints.Add($"Lower the partial clip audio similarity threshold below {formatSimilarity(match.Similarity)} to catch this pair.");
 				return false;
 			}
+			sb.AppendLine($"Compared with chance: {formatSimilarity(match.AboveChance)} of the way from what unrelated audio of this kind has in common to identical — required: at least {(AudioClipMatch.RequiredAboveChance(simThreshold) * 100).ToString("0.#", inv)}%");
+			if (!match.IsConvincing(simThreshold)) {
+				if (match.AboveChance >= AudioClipMatch.RequiredAboveChance(simThreshold))
+					sb.AppendLine($"That rests on {match.BitsAboveChance.ToString("0.#", inv)} bits of the fingerprint — required: at least {AudioClipMatch.MinBitsAboveChance.ToString("0.#", inv)}");
+				sb.AppendLine("FAIL — the audio is hardly more alike than two unrelated recordings can be. Steady noise, silence and very short clips do not hold enough to tell.");
+				failures.Add("The audio match may be chance: the shorter video is too short, too steady or too silent to be recognized.");
+				return false;
+			}
+			double offsetSec = match.OffsetSec;
 
 			if (Settings.PartialClipRequireVisualMatch) {
 				bool pass = VerifyPartialClipVisually(source, clip, offsetSec, out float visualSim);
