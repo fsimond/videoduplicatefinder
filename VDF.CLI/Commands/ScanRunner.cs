@@ -52,25 +52,45 @@ namespace VDF.CLI.Commands {
 			Console.Error.WriteLine("[scan] AI components ready.");
 		}
 
-		/// <summary>How the native-binding check looks for FFmpeg of another version; tests swap it.</summary>
+		/// <summary>How the native-binding check looks for FFmpeg libraries of another version; tests swap it.</summary>
 		internal static Func<VDF.Core.FFTools.FFmpegNative.NativeLibraryMismatch?> FindNativeMismatch =
 			VDF.Core.FFTools.FFmpegNative.NativeLibraryVersions.FindMismatch;
 
 		/// <summary>
-		/// --native-ffmpeg, but the FFmpeg libraries found are another version (typically an
-		/// FFmpeg 8 left from before VDF moved to FFmpeg 9): the error to print before the scan,
-		/// with the reason and both ways out. Null when the native binding was not asked for or
-		/// nothing of another version is in the way.
+		/// What to print before a scan that wants FFmpeg's libraries but cannot use them, because they
+		/// are missing or another version (typically an FFmpeg 8 left from before VDF moved to FFmpeg 9).
+		/// Asked for with --native-ffmpeg, that is an error to stop with; by default the FFmpeg program
+		/// steps in. Null when all is well.
 		/// </summary>
-		internal static string? NativeFfmpegProblem(VDF.Core.Settings settings) {
+		internal static string? NativeFfmpegProblem(VDF.Core.Settings settings, bool askedFor) {
 			if (!settings.UseNativeFfmpegBinding)
 				return null;
 			var mismatch = FindNativeMismatch();
-			if (mismatch == null)
+			if (mismatch == null && ScanEngine.NativeFFmpegExists)
 				return null;
-			return $"Error: {VDF.Core.FFTools.FFmpegNative.FFmpegHelper.DescribeMismatch(mismatch)}{Environment.NewLine}" +
-				$"Install the {mismatch.Needed} shared libraries next to vdf-cli (Windows and Linux: the gpl-shared build from " +
-				"https://github.com/BtbN/FFmpeg-Builds/releases; macOS: brew upgrade ffmpeg), or run without --native-ffmpeg.";
+			string reason = mismatch != null
+				? VDF.Core.FFTools.FFmpegNative.FFmpegHelper.DescribeMismatch(mismatch)
+				: $"FFmpeg's libraries were not found ({string.Join(", ", VDF.Core.FFTools.FFmpegNative.FFmpegHelper.GenerateLibraryFileNames())}).";
+			string libraries = $"the {VDF.Core.FFTools.FFmpegNative.NativeLibraryVersions.Needed} shared libraries next to vdf-cli (Windows and Linux: the gpl-shared build from " +
+				"https://github.com/BtbN/FFmpeg-Builds/releases; macOS: brew upgrade ffmpeg)";
+			return askedFor
+				? $"Error: {reason}{Environment.NewLine}Install {libraries}, or run without --native-ffmpeg."
+				: $"[scan] {reason} The scan starts the FFmpeg program for every frame instead, which often takes several times as long.{Environment.NewLine}" +
+					$"[scan] To change that, install {libraries}. --native-ffmpeg false hides this message.";
+		}
+
+		/// <summary>Prints what is missing of FFmpeg, if anything. False when the scan cannot start without it.</summary>
+		internal static bool CheckFfmpeg(VDF.Core.Settings settings, System.CommandLine.ParseResult parseResult) {
+			bool askedFor = parseResult.GetResult(SharedOptions.NativeFfmpeg) is { Implicit: false };
+			string? problem = NativeFfmpegProblem(settings, askedFor);
+			bool canStart = problem == null || !askedFor;
+			if (canStart && !(ScanEngine.CanDecode(settings.UseNativeFfmpegBinding) && ScanEngine.FFprobeExists)) {
+				problem = "Error: FFmpeg was not found. Put ffmpeg and ffprobe next to vdf-cli or in a folder on the PATH.";
+				canStart = false;
+			}
+			if (problem != null)
+				Console.Error.WriteLine(problem);
+			return canStart;
 		}
 
 		/// <summary>The error to print when the database folder does not exist, null when all is well.</summary>

@@ -22,6 +22,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		readonly SwsContext* _pConvertContext;
 		readonly Size _sourceSize;
 		readonly AVPixelFormat _sourcePixelFormat;
+		readonly AVPixelFormat _destinationPixelFormat;
+		(AVColorSpace Matrix, AVColorRange Range) _sourceColors = (AVColorSpace.AVCOL_SPC_UNSPECIFIED, AVColorRange.AVCOL_RANGE_UNSPECIFIED);
 
 		public enum ScaleQuality {
 			FastBilinear,
@@ -53,6 +55,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 			_sourceSize = sourceSize;
 			_sourcePixelFormat = sourcePixelFormat;
+			_destinationPixelFormat = destinationPixelFormat;
 			_pConvertContext = ffmpeg.sws_getContext(sourceSize.Width,
 				sourceSize.Height,
 				sourcePixelFormat,
@@ -103,6 +106,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 		public AVFrame Convert(AVFrame sourceFrame) {
 			ValidateSourceFrame(in sourceFrame, _sourceSize, _sourcePixelFormat);
+			UseColorsOf(in sourceFrame);
 			ffmpeg.av_frame_make_writable(_pConvertedFrame).ThrowExceptionIfError();
 			ffmpeg.sws_scale(_pConvertContext,
 				sourceFrame.data,
@@ -113,6 +117,28 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				_pConvertedFrame->linesize).ThrowExceptionIfError();
 
 			return *_pConvertedFrame;
+		}
+
+		/// <summary>
+		/// swscale takes every video for BT.601 with limited range unless told otherwise, so HD videos got
+		/// slightly wrong colours and full-range VP9, AV1 and 10-bit ones too much contrast. FFmpeg's own
+		/// program passes both on as well.
+		/// </summary>
+		void UseColorsOf(in AVFrame frame) {
+			if (_sourceColors == (frame.colorspace, frame.color_range))
+				return;
+			int* sourceMatrix, targetMatrix;
+			int sourceIsFull, targetIsFull, brightness, contrast, saturation;
+			if (ffmpeg.sws_getColorspaceDetails(_pConvertContext, &sourceMatrix, &sourceIsFull, &targetMatrix, &targetIsFull, &brightness, &contrast, &saturation) < 0)
+				return;
+			if (frame.color_range != AVColorRange.AVCOL_RANGE_UNSPECIFIED)
+				sourceIsFull = frame.color_range == AVColorRange.AVCOL_RANGE_JPEG ? 1 : 0;
+			// Grey is the brightness as it is stored, whatever the matrix: a copy that lost this
+			// information still gets the same picture.
+			int_array4 target = *(int_array4*)targetMatrix;
+			int_array4 source = _destinationPixelFormat == AVPixelFormat.AV_PIX_FMT_GRAY8 ? target : *(int_array4*)ffmpeg.sws_getCoefficients((int)frame.colorspace);
+			ffmpeg.sws_setColorspaceDetails(_pConvertContext, in source, sourceIsFull, in target, targetIsFull, brightness, contrast, saturation);
+			_sourceColors = (frame.colorspace, frame.color_range);
 		}
 	}
 }

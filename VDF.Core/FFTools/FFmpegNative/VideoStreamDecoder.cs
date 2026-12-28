@@ -15,7 +15,9 @@
 //
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using FFmpeg.AutoGen;
+using VDF.Core.Utils;
 
 namespace VDF.Core.FFTools.FFmpegNative {
 	unsafe class VideoStreamDecoder : IDisposable {
@@ -31,6 +33,23 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		long _deadlineTicks;
 		long _positionDeadlineTicks;
 		readonly bool _analysisDecode;
+		GCHandle _logLines;
+		bool _counted;
+
+		/// <summary>Decoders that are open in this process.</summary>
+		static int _openDecoders;
+		/// <summary>In a decode worker, which opens one file at a time: how many files all the workers decode at the moment.</summary>
+		internal static int FilesInAllWorkers;
+
+		/// <summary>
+		/// How many threads a decoder gets: its share of the processor, but only a few for a small
+		/// picture, where more of them would mostly wait for each other. The frames are the same with
+		/// any number.
+		/// </summary>
+		internal static int ThreadsFor(int filesAtOnce, int width, int height, int processors) {
+			long most = Math.Clamp(4 + (long)width * height / 100_000, 4, 16);
+			return (int)Math.Clamp(processors / Math.Max(1, filesAtOnce), 1, most);
+		}
 
 		/// <summary>Longest wait for opening the file or for its next packet.</summary>
 		internal const int DefaultTimeoutMs = 15_000;
@@ -99,6 +118,13 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				_pCodecContext->skip_loop_filter = AVDiscard.AVDISCARD_ALL;
 				_pCodecContext->flags2 |= ffmpeg.AV_CODEC_FLAG2_FAST;
 			}
+			// libavcodec uses one thread unless told otherwise. That is enough where the graphics card
+			// does the work, and for a still image, which has no further picture to decode.
+			if (HWDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && !FileUtils.IsImageFile(url))
+				_pCodecContext->thread_count = ThreadsFor(Math.Max(Volatile.Read(ref _openDecoders) + 1, FilesInAllWorkers),
+					_pCodecContext->width, _pCodecContext->height, Environment.ProcessorCount);
+			_logLines = FfmpegLogCapture.ForDecoder();
+			_pCodecContext->opaque = (void*)GCHandle.ToIntPtr(_logLines);
 			ffmpeg.avcodec_open2(_pCodecContext, codec, null).ThrowExceptionIfError();
 
 			CodecName = ffmpeg.avcodec_get_name(codec->id);
@@ -127,7 +153,12 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			_pFrame = ffmpeg.av_frame_alloc();
 			if (_pFrame == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVFrame.");
+			_counted = true;
+			Interlocked.Increment(ref _openDecoders);
 		}
+
+		/// <summary>Threads libavcodec really uses for this file. Some formats can only be decoded by one.</summary>
+		internal int ThreadCount => _pCodecContext->thread_count;
 
 		public string CodecName { get; }
 		/// <summary>The stream's display matrix, as far as it says how to turn the picture (#910).</summary>
@@ -194,6 +225,13 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				ffmpeg.avcodec_free_context(&pCodecContext);
 				_pCodecContext = null;
 			}
+			// Only now: until then the decoder's threads may still report something.
+			if (_logLines.IsAllocated)
+				_logLines.Free();
+			if (_counted) {
+				_counted = false;
+				Interlocked.Decrement(ref _openDecoders);
+			}
 			if (_pFormatContext != null) {
 				AVFormatContext* pFormatContext = _pFormatContext;
 				ffmpeg.avformat_close_input(&pFormatContext);
@@ -206,6 +244,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		/// <summary>
 		/// Classifies an <c>avcodec_send_packet</c> return code so <see cref="TryDecodeFrame"/>
 		/// drains buffered frames on <c>EAGAIN</c> and retries the packet instead of throwing.
+		/// A decoder with several threads reports a corrupt packet later: when another one is sent, or
+		/// in <c>avcodec_receive_frame</c>.
 		/// </summary>
 		internal static SendPacketAction ClassifySendPacketResult(int sendErr) {
 			if (sendErr >= 0)
@@ -261,7 +301,13 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// and forced a CLI fallback for every JPEG (native analogue of the #801 -ss-on-stills
 			// bug). For position 0 we just decode forward from the start, matching the CLI grabber.
 			if (seek) {
-				if (ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0)
+				long seekPts = targetPts;
+				// Many formats (MPEG-TS, AVI) seek by decoding time. With B-frames a keyframe is decoded a
+				// little before it is shown, so one shown just before the target was missed and the next one
+				// returned, seconds later. FFmpeg's own program starts earlier by the same 3/23 s.
+				if ((_pFormatContext->iformat->flags & ffmpeg.AVFMT_SEEK_TO_PTS) == 0 && stream->codecpar->video_delay > 0)
+					seekPts = Math.Max(Convert.ToInt64(startPts), targetPts - Convert.ToInt64(ticksPerSecond * 3 / 23));
+				if (ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, seekPts, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0)
 					ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_ANY).ThrowExceptionIfError();
 
 				ffmpeg.avcodec_flush_buffers(_pCodecContext);
@@ -278,6 +324,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// to the CLI process — see issue #731. Cap so a truly corrupt file still bails.
 			const int maxBadPackets = 64;
 			int badPacketCount = 0;
+			bool IsBadPacket(int error) => error < 0 && ClassifySendPacketResult(error) == SendPacketAction.SkipCorruptPacket;
 			// Once the demuxer is exhausted we send a single null packet to put the decoder
 			// into draining mode. Intra single-frame codecs (e.g. MJPEG still images) buffer
 			// their only frame and emit it only after a flush; without draining that frame is
@@ -366,6 +413,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 						}
 						continue;
 					}
+					if (IsBadPacket(recvErr) && ++badPacketCount <= maxBadPackets)
+						continue;
 					if (recvErr < 0) { // includes AVERROR_EOF: decoder fully drained, no frame at target
 						frame = *_pFrame;
 						return false;

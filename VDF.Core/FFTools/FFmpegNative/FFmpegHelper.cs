@@ -154,8 +154,13 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			return false;
 		}
 
+		/// <summary>Whether this PC has FFmpeg's libraries, for tests that need the one or the other.</summary>
+		internal static bool? TestOverrideLibrariesExist;
+
 		internal static bool DoFFmpegLibraryFilesExist {
 			get {
+				if (TestOverrideLibrariesExist is { } exist)
+					return exist;
 				if (ffmpegLibraryFound)
 					return true;
 				ffmpegLibraryFound = FindFFmpegLibraryFiles();

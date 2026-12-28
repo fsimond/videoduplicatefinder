@@ -112,7 +112,7 @@ namespace VDF.GUI.ViewModels {
 
 		readonly DispatcherTimer scheduledScanTimer = new();
 		DateTime lastScheduledScanDate = DateTime.MinValue;
-		bool scheduledScanInProgress;
+		internal bool scheduledScanInProgress;
 		bool scheduleTimeInvalidNotified;
 
 		bool _IsScanning;
@@ -711,8 +711,7 @@ namespace VDF.GUI.ViewModels {
 				Logger.Instance.Warn(App.Lang["Log.ScheduledScanSkippedWithResults"]);
 				return;
 			}
-			if ((SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.NativeFFmpegExists) ||
-				(!SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.FFmpegExists)) {
+			if (!ScanEngine.CanDecode(SettingsFile.Instance.UseNativeFfmpegBinding)) {
 				Logger.Instance.Warn(App.Lang["Log.ScheduledScanSkippedMissingFfmpeg"]);
 				return;
 			}
@@ -1600,27 +1599,6 @@ Non-Windows setup:
 			return msg;
 		}
 
-		/// <summary>
-		/// Message for the specific case where 'Use native FFmpeg binding' is on and the
-		/// FFmpeg/FFprobe executables were found, but the matching shared libraries were not.
-		/// The native binding cannot use the executable, so "FFmpeg was not found" is wrong and
-		/// confusing here — guide the user to either disable native binding or install the libs.
-		/// </summary>
-		public static string GetNativeLibrariesMissingMessage() {
-			int ffMajor = MapToFfmpegMajor(ffmpeg.LIBAVCODEC_VERSION_MAJOR, ffmpeg.LIBAVFORMAT_VERSION_MAJOR, ffmpeg.LIBAVUTIL_VERSION_MAJOR);
-			string versionPart = ffMajor == 0 ? "FFmpeg" : $"FFmpeg {ffMajor}.x";
-			string archPart = ArchString(RuntimeInformation.ProcessArchitecture);
-
-			// Library file names are platform-specific but not translatable (filenames).
-			string libNames = OperatingSystem.IsWindows()
-				? "avcodec-*.dll, avformat-*.dll, avutil-*.dll, swresample-*.dll, swscale-*.dll"
-				: OperatingSystem.IsMacOS()
-					? "libavcodec.*.dylib, libavformat.*.dylib, libavutil.*.dylib, libswresample.*.dylib, libswscale.*.dylib"
-					: "libavcodec.so.*, libavformat.so.*, libavutil.so.*, libswresample.so.*, libswscale.so.*";
-
-			return string.Format(App.Lang["Message.NativeFfmpegLibrariesMissing"], versionPart, archPart, libNames);
-		}
-
 		public ReactiveCommand<string, Unit> StartScanCommand => ReactiveCommand.CreateFromTask(async (string command) => {
 			if (CoreUtils.IsDatabaseFolderMissing(SettingsFile.Instance.CustomDatabaseFolder)) {
 				await MessageBoxService.Show(App.Lang["Message.CustomDatabaseFolderMissing"]);
@@ -1632,29 +1610,11 @@ Non-Windows setup:
 				}
 			}
 
-			bool nativeMissing = SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.NativeFFmpegExists;
-			if (nativeMissing && Core.FFTools.FFmpegNative.NativeLibraryVersions.FindMismatch() is { } mismatch) {
-				// FFmpeg of another version is there (an update to a newer FFmpeg binding):
-				// ask, and say why, instead of replacing it behind the user's back.
-				if (!await OfferNativeFfmpegUpdateAsync(mismatch))
-					return;
-			}
-			else if (nativeMissing ||
-				(!SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.FFmpegExists) ||
-				!ScanEngine.FFprobeExists) {
+			if (!ScanEngine.CanDecode(SettingsFile.Instance.UseNativeFfmpegBinding) || !ScanEngine.FFprobeExists)
 				await DownloadSharedFfmpegAsync();
-			}
-			// Native binding on, shared libraries still missing, but the ffmpeg/ffprobe
-			// executables ARE present: don't claim "FFmpeg was not found" — point the user
-			// at the actual distinction (native needs shared libs) and the one-click way out
-			// (disable native binding to use the executable). See issue #788.
-			if (SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.NativeFFmpegExists &&
-				ScanEngine.FFmpegExists && ScanEngine.FFprobeExists) {
-				await MessageBoxService.Show(GetNativeLibrariesMissingMessage());
+			else if (!await OfferNativeFfmpegAsync())
 				return;
-			}
-			if ((SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.NativeFFmpegExists) ||
-				(!SettingsFile.Instance.UseNativeFfmpegBinding && !ScanEngine.FFmpegExists)) {
+			if (!ScanEngine.CanDecode(SettingsFile.Instance.UseNativeFfmpegBinding)) {
 				await MessageBoxService.Show(GetRequiredFfmpegPackage(CoreUtils.CurrentFolder));
 				return;
 			}
@@ -1665,10 +1625,6 @@ Non-Windows setup:
 				else {
 					await MessageBoxService.Show(App.Lang["Message.FFprobeMissing"]);
 				}
-				return;
-			}
-			if (SettingsFile.Instance.UseNativeFfmpegBinding && SettingsFile.Instance.HardwareAccelerationMode == Core.FFTools.FFHardwareAccelerationMode.auto) {
-				await MessageBoxService.Show(App.Lang["Message.NativeFfmpegAutoNotSupported"]);
 				return;
 			}
 			if (SettingsFile.Instance.NeedsAiComponents &&

@@ -84,6 +84,24 @@ public class SharedOptionsApplyTests {
 		Assert.True(settings.FastAnalysisDecode);
 	}
 
+	// ---- --native-ffmpeg ----
+
+	[Fact]
+	public void NativeFfmpeg_FollowsTheSettings_UnlessAnOptionSaysOtherwise() {
+		static bool Native(bool setting, params string[] args) {
+			var settings = new Settings { UseNativeFfmpegBinding = setting };
+			SharedOptions.ApplyToSettings(settings, ScanCommand.Build().Parse(args));
+			return settings.UseNativeFfmpegBinding;
+		}
+		Assert.True(Native(true));
+		Assert.False(Native(false));
+		Assert.True(Native(false, "--native-ffmpeg"));
+		Assert.False(Native(true, "--native-ffmpeg", "false"));
+		// Only the FFmpeg program takes custom arguments: whoever gives some wants them to be used.
+		Assert.False(Native(true, "--ff-args=-vf hflip"));
+		Assert.True(Native(true, "--ff-args=-vf hflip", "--native-ffmpeg"));
+	}
+
 	// ---- --in-process-native ----
 
 	[Fact]

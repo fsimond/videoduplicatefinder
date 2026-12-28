@@ -34,10 +34,8 @@ namespace VDF.CLI.Commands {
 					Console.Error.WriteLine("Error: at least one --include path is required.");
 					return 1;
 				}
-				if (ScanRunner.NativeFfmpegProblem(engine.Settings) is { } nativeProblem) {
-					Console.Error.WriteLine(nativeProblem);
+				if (!ScanRunner.CheckFfmpeg(engine.Settings, parseResult))
 					return 1;
-				}
 				if (ScanRunner.DatabaseFolderProblem(engine.Settings.CustomDatabaseFolder) is { } folderProblem) {
 					Console.Error.WriteLine(folderProblem);
 					return 1;

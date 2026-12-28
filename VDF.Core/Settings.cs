@@ -29,7 +29,13 @@ namespace VDF.Core {
 		public bool IgnoreReparsePoints;
 		public bool ExcludeHardLinks;
 		public bool GeneratePreviewThumbnails;
-		public bool UseNativeFfmpegBinding;
+		/// <summary>
+		/// Decode with FFmpeg's libraries instead of starting the FFmpeg program for every frame, which
+		/// often takes several times as long. Where the libraries are missing, and for files they cannot
+		/// read, the program is used all the same. On by default where decode workers run them (GUI, CLI, Web);
+		/// inside any other program, a broken file could take that program down.
+		/// </summary>
+		public bool UseNativeFfmpegBinding = FFTools.DecodeWorker.DecodeWorkerPool.IsSupported;
 		/// <summary>
 		/// Skip deblocking and non-reference frames when decoding comparison samples.
 		/// This can select a later frame. Display thumbnails always use full decoding.

@@ -345,6 +345,11 @@ namespace VDF.Core {
 		public static bool FFmpegExists => !string.IsNullOrEmpty(FfmpegEngine.FFmpegPath);
 		public static bool FFprobeExists => !string.IsNullOrEmpty(FFProbeEngine.FFprobePath);
 		public static bool NativeFFmpegExists => FFTools.FFmpegNative.FFmpegHelper.DoFFmpegLibraryFilesExist;
+		/// <summary>
+		/// Whether a scan has anything to read files with: the FFmpeg program, which also steps in where
+		/// FFmpeg's libraries are missing, or else the libraries, if it may use them.
+		/// </summary>
+		public static bool CanDecode(bool useNativeBinding) => FFmpegExists || useNativeBinding && NativeFFmpegExists;
 
 		/// <param name="searchAndCompare">
 		/// When true (GUI/Web default) the search chains straight into <see cref="StartCompare"/>.
@@ -539,12 +544,14 @@ namespace VDF.Core {
 		void PrepareSearch() {
 			ResetExcludedLogging();
 			//Using VDF.GUI we know fftools exist at this point but VDF.Core might be used in other projects as well
-			if (!Settings.UseNativeFfmpegBinding && !FFmpegExists)
+			if (!CanDecode(Settings.UseNativeFfmpegBinding))
 				throw new FFNotFoundException("Cannot find FFmpeg");
 			if (!FFprobeExists)
 				throw new FFNotFoundException("Cannot find FFprobe");
-			if (Settings.UseNativeFfmpegBinding && !FFTools.FFmpegNative.FFmpegHelper.DoFFmpegLibraryFilesExist)
-				throw new FFNotFoundException($"Cannot find FFmpeg libraries. {FFTools.FFmpegNative.FFmpegHelper.DescribeExpectedLibraries()}");
+			if (Settings.UseNativeFfmpegBinding && !NativeFFmpegExists)
+				Logger.Instance.Info($"FFmpeg's libraries were not found, so this scan starts the FFmpeg program for every frame, which takes longer. {FFTools.FFmpegNative.FFmpegHelper.DescribeExpectedLibraries()}");
+			else if (Settings.UseNativeFfmpegBinding && !string.IsNullOrWhiteSpace(Settings.CustomFFArguments))
+				Logger.Instance.Info("The custom FFmpeg arguments are only used for files that the native binding cannot read. Turn it off to use them for all files.");
 			// Fail fast with an actionable message instead of erroring on every file later.
 			if (Settings.NeedsAiComponents)
 				AI.AiComponents.EnsureReady();
@@ -1283,7 +1290,7 @@ namespace VDF.Core {
 								}
 								info = prefetchedSamples?.MediaInfo;
 							}
-							else if (Settings.UseNativeFfmpegBinding) {
+							else if (FfmpegEngine.UseNativeBinding) {
 								// In-process decode: crash breadcrumbs like the sampling itself (#861).
 								ScanCrashJournal.Begin(ScanCrashJournal.PhaseSampling, entry.Path);
 								try {

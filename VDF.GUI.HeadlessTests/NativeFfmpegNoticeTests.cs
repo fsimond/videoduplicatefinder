@@ -13,22 +13,32 @@
 //     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
 // */
 //
-// The GUI's notice for "native binding on, but the FFmpeg found is another version" (startup and
-// scan start). Its text is formatted from the locale files, so a translation with a broken
-// placeholder would throw at the user instead of telling them anything.
+// The GUI's offer for "native binding on, but FFmpeg's libraries are missing or another version"
+// (startup and scan start). A scan works without them as well, only slower, so the user is asked once
+// and never kept from scanning. The text is formatted from the locale files: a translation with a
+// broken placeholder would throw at the user instead of telling them anything.
 
+using System.Reactive.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.LogicalTree;
+using VDF.Core;
+using VDF.Core.FFTools;
+using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 using VDF.GUI.Data;
 using VDF.GUI.ViewModels;
 using VDF.GUI.Views;
+using static VDF.GUI.Data.MessageBoxButtons;
 
 namespace VDF.GUI.HeadlessTests;
 
-public class NativeFfmpegNoticeTests {
+public sealed class NativeFfmpegNoticeTests : IDisposable {
 
 	const string Folder = @"C:\Tools\VDF\bin";
+	static readonly NativeLibraryMismatch Ffmpeg8 = new(62, 63, Folder);
+
+	public NativeFfmpegNoticeTests() => FFmpegHelper.TestOverrideLibrariesExist = false;
+	public void Dispose() => FFmpegHelper.TestOverrideLibrariesExist = null;
 
 	/// <summary>FFmpeg 8's libraries as an older VDF downloaded them, spelled for this OS.</summary>
 	static IEnumerable<string> Ffmpeg8Libraries() =>
@@ -74,27 +84,94 @@ public class NativeFfmpegNoticeTests {
 		}
 	});
 
-	[Fact]
-	public Task WhereADownloadExists_ItIsOffered() => HeadlessUi.Run(() => {
-		string text = MainWindowVM.NativeMismatchText(Folder, "FFmpeg 8", "FFmpeg 9", canDownload: true);
+	/// <summary>
+	/// Starts a scan without a folder to scan: one that gets past FFmpeg ends with the box about that.
+	/// The download does nothing here, as if it had failed.
+	/// </summary>
+	/// <returns>The message boxes that came up, and what the setting is afterwards.</returns>
+	static async Task<(string[] Boxes, bool NativeBinding)> StartScan(MessageBoxButtons?[] answers, bool scheduled = false) {
+		var (_, vm) = HeadlessUi.Shell();
+		var settings = SettingsFile.Instance;
+		var before = (settings.UseNativeFfmpegBinding, settings.HardwareAccelerationMode, settings.Includes);
+		(settings.UseNativeFfmpegBinding, settings.HardwareAccelerationMode, settings.Includes) = (true, FFHardwareAccelerationMode.auto, new());
+		(vm.IsFfmpegDownloadInProgress, vm.scheduledScanInProgress) = (true, scheduled);
+		try {
+			string[] boxes = await MessageBoxes.Answer(vm.StartScanCommand.Execute("FullScan").ToTask(), answers);
+			return (boxes, settings.UseNativeFfmpegBinding);
+		}
+		finally {
+			(vm.IsFfmpegDownloadInProgress, vm.scheduledScanInProgress) = (false, false);
+			(settings.UseNativeFfmpegBinding, settings.HardwareAccelerationMode, settings.Includes) = before;
+		}
+	}
 
-		Assert.Contains(Folder, text);
-		Assert.Contains("are FFmpeg 8", text);
-		Assert.Contains("Download FFmpeg 9 now?", text);
-		// The way out without downloading names the switch exactly as Settings shows it.
-		Assert.Contains($"\"{App.Lang["MainWindow.Settings.UseNativeFfmpegBinding"]}\"", text);
+	static bool Asks(string box) => box.Contains("Download FFmpeg 9 now?");
+	static bool IsAboutTheFolders(string box) => box.EndsWith(App.Lang["Message.NoScanFolders"]);
+	/// <summary>False where no build is published (macOS), so that there is nothing to offer, or without FFmpeg.</summary>
+	static bool CanOffer => FfmpegDownloader.GetDownloadPlans().Count > 0 && ScanEngine.FFmpegExists && ScanEngine.FFprobeExists;
+
+	[Fact]
+	public void ANewInstallation_HasItOn() => Assert.True(new SettingsFile().UseNativeFfmpegBinding);
+
+	[Fact]
+	public Task ScanStart_No_TurnsItOffAndGoesOn() => HeadlessUi.Run(async () => {
+		if (!CanOffer) return;
+		var (boxes, nativeBinding) = await StartScan([No, Ok]);
+
+		Assert.True(Asks(boxes[0]), boxes[0]);
+		Assert.True(IsAboutTheFolders(boxes[1]), boxes[1]);
+		Assert.False(nativeBinding); // so this was the only time
 	});
 
 	[Fact]
-	public Task WhereNoneExists_ItSaysHowToInstall() => HeadlessUi.Run(() => {
-		string text = MainWindowVM.NativeMismatchText(Folder, "FFmpeg 8", "FFmpeg 9", canDownload: false);
+	public Task ScanStart_ClosedOrNotDownloaded_WaitsForTheUser() => HeadlessUi.Run(async () => {
+		if (!CanOffer) return;
+		foreach (MessageBoxButtons? answer in new MessageBoxButtons?[] { null, Yes }) {
+			var (boxes, nativeBinding) = await StartScan([answer]);
 
-		Assert.Contains("brew upgrade ffmpeg", text);
-		Assert.DoesNotContain("Download", text);
+			Assert.True(Asks(Assert.Single(boxes)), boxes[0]);
+			Assert.True(nativeBinding);
+		}
+	});
+
+	/// <summary>Nobody is there to answer: it scans, and only the log says that this takes longer.</summary>
+	[Fact]
+	public Task ScheduledScan_IsNotKeptWaiting() => HeadlessUi.Run(async () => {
+		if (!CanOffer) return;
+		var (boxes, nativeBinding) = await StartScan([Ok], scheduled: true);
+
+		Assert.True(IsAboutTheFolders(Assert.Single(boxes)), boxes[0]);
+		Assert.True(nativeBinding);
+	});
+
+	/// <summary>Also with hardware acceleration 'auto', the default, which used to be refused with the native binding.</summary>
+	[Fact]
+	public Task ScanStart_WithTheLibraries_AsksNothing() => HeadlessUi.Run(async () => {
+		if (!CanOffer) return;
+		FFmpegHelper.TestOverrideLibrariesExist = true;
+
+		var (boxes, nativeBinding) = await StartScan([Ok]);
+
+		Assert.True(IsAboutTheFolders(Assert.Single(boxes)), boxes[0]);
+		Assert.True(nativeBinding);
 	});
 
 	[Fact]
-	public Task EveryLanguage_FormatsBothNotices() => HeadlessUi.Run(() => {
+	public Task Offer_SaysWhatIsThereAndWhatIsNeeded() => HeadlessUi.Run(() => {
+		string another = MainWindowVM.NativeFfmpegOffer(Ffmpeg8), none = MainWindowVM.NativeFfmpegOffer(null);
+
+		Assert.Contains(Folder, another);
+		Assert.Contains("are FFmpeg 8", another);
+		Assert.Contains("but not the FFmpeg libraries (FFmpeg 9", none);
+		foreach (string text in new[] { another, none }) {
+			Assert.True(Asks(text), text);
+			// The setting that "No" turns off is named exactly as the settings show it.
+			Assert.Contains($"\"{App.Lang["MainWindow.Settings.UseNativeFfmpegBinding"]}\"", text);
+		}
+	});
+
+	[Fact]
+	public Task EveryLanguage_FormatsBothOffers() => HeadlessUi.Run(() => {
 		try {
 			// Every shipped locale, not a fixed list: a fixed list silently skipped each
 			// language added after it was written (ru in #951).
@@ -102,11 +179,11 @@ public class NativeFfmpegNoticeTests {
 			Assert.Contains("zh-Hans", languages); // discovery worked, not the "en" fallback
 			foreach (string lang in languages) {
 				App.Lang.LoadLanguage(lang);
-				foreach (bool canDownload in new[] { true, false }) {
-					string text = MainWindowVM.NativeMismatchText(Folder, "FFmpeg 8", "FFmpeg 9", canDownload);
-					Assert.True(text.Contains(Folder) && text.Contains("FFmpeg 8") && text.Contains("FFmpeg 9") &&
+				foreach (NativeLibraryMismatch? found in new[] { Ffmpeg8, null }) {
+					string text = MainWindowVM.NativeFfmpegOffer(found);
+					Assert.True((found == null || text.Contains(Folder) && text.Contains("FFmpeg 8")) && text.Contains("FFmpeg 9") &&
 						text.Contains(App.Lang["MainWindow.Settings.UseNativeFfmpegBinding"]),
-						$"{lang} ({(canDownload ? "download" : "manual")}) is missing a placeholder: {text}");
+						$"{lang} ({(found == null ? "none" : "another version")}) is missing a placeholder: {text}");
 				}
 			}
 		}

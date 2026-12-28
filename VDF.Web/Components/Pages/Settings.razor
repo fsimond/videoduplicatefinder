@@ -245,7 +245,7 @@
         <input type="checkbox"
                checked="@Scan.Settings.UseNativeFfmpegBinding"
                @onchange="e => Scan.Settings.UseNativeFfmpegBinding = (bool)e.Value!" />
-        Use native FFmpeg binding
+        Use native FFmpeg binding (much faster than starting the FFmpeg program for every frame)
     </label>
     <label>
         Hardware acceleration
@@ -256,7 +256,7 @@
         </select>
     </label>
     <label>
-        Custom FFmpeg arguments
+        Custom FFmpeg arguments (only used by the FFmpeg program, so turn off the native binding)
         <input type="text"
                value="@Scan.Settings.CustomFFArguments"
                @onchange="e => Scan.Settings.CustomFFArguments = e.Value?.ToString() ?? string.Empty" />

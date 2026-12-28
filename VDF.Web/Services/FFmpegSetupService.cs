@@ -35,36 +35,39 @@ public enum FFmpegSetupState {
 // page's status text/percent. The download/verify/extract/install logic lives in
 // VDF.Core.FFTools.FfmpegDownloader, shared with the GUI.
 public sealed class FFmpegSetupService {
-	public FFmpegSetupState State { get; private set; }
+	public FFmpegSetupState State { get; internal set; }
 	public string StatusMessage { get; private set; } = string.Empty;
 	public double DownloadProgress { get; private set; }
-	public bool IsReady => State == FFmpegSetupState.Ready;
+	/// <summary>Ready to scan. A download of FFmpeg's libraries that failed does not stand in the way.</summary>
+	public bool IsReady => State == FFmpegSetupState.Ready ||
+		State == FFmpegSetupState.Failed && ScanEngine.FFmpegExists && ScanEngine.FFprobeExists;
 
 	/// <summary>
-	/// Native binding on, but the FFmpeg libraries found are another version (typically the
-	/// FFmpeg 8 an older VDF downloaded): why it cannot start and what to do. Shown on the
-	/// scan page until it is fixed or the binding is turned off; null otherwise.
+	/// Native binding on, but FFmpeg's libraries are missing or another version (typically the
+	/// FFmpeg 8 an older VDF downloaded): why scans take longer than they could. Shown on the scan
+	/// page where the right version can be downloaded, until it is or the binding is turned off;
+	/// elsewhere (Docker, macOS) only the scan's log says so. Null otherwise.
 	/// </summary>
-	public string? NativeMismatchMessage { get; private set; }
+	public string? NativeBindingHint { get; private set; }
 	/// <summary>The FFmpeg the native binding needs, for the download button ("FFmpeg 9").</summary>
-	public string NativeBindingNeeds { get; private set; } = string.Empty;
-	/// <summary>A matching download exists here (not in Docker, not on macOS).</summary>
-	public bool CanDownloadForNativeBinding { get; private set; }
+	public static string NativeBindingNeeds => NativeLibraryVersions.Needed;
 
 	public event Action? StateChanged;
 
 	readonly Func<bool> nativeBindingOn;
+	readonly Func<bool> librariesExist;
 	readonly Func<NativeLibraryMismatch?> findMismatch;
-	readonly Func<bool> inDocker;
-	NativeLibraryMismatch? loggedMismatch;
+	readonly Func<bool> canDownload;
 
 	public FFmpegSetupService(ScanService scan)
-		: this(() => scan.Settings.UseNativeFfmpegBinding, NativeLibraryVersions.FindMismatch, IsRunningInDocker) { }
+		: this(() => scan.Settings.UseNativeFfmpegBinding, () => ScanEngine.NativeFFmpegExists, NativeLibraryVersions.FindMismatch,
+			() => !IsRunningInDocker() && FfmpegDownloader.GetDownloadPlans().Count > 0) { }
 
-	internal FFmpegSetupService(Func<bool> nativeBindingOn, Func<NativeLibraryMismatch?> findMismatch, Func<bool> inDocker) {
+	internal FFmpegSetupService(Func<bool> nativeBindingOn, Func<bool> librariesExist, Func<NativeLibraryMismatch?> findMismatch, Func<bool> canDownload) {
 		this.nativeBindingOn = nativeBindingOn;
+		this.librariesExist = librariesExist;
 		this.findMismatch = findMismatch;
-		this.inDocker = inDocker;
+		this.canDownload = canDownload;
 	}
 
 	void Notify() => StateChanged?.Invoke();
@@ -74,26 +77,14 @@ public sealed class FFmpegSetupService {
 	/// listings), so the scan page runs it whenever it opens: the setting may have changed.
 	/// </summary>
 	public void CheckNativeBinding() {
-		var mismatch = nativeBindingOn() ? findMismatch() : null;
-		string? message = null;
-		bool canDownload = false;
-		if (mismatch != null) {
-			bool docker = inDocker();
-			canDownload = !docker && FfmpegDownloader.GetDownloadPlans().Count > 0;
-			message = FFmpegHelper.DescribeMismatch(mismatch) + " " + (
-				docker ? $"Use an image with {mismatch.Needed}, or turn off the native FFmpeg binding in Settings."
-				: canDownload ? $"Download {mismatch.Needed} here, or turn off the native FFmpeg binding in Settings."
-				: $"Install the {mismatch.Needed} shared libraries (macOS: brew upgrade ffmpeg), or turn off the native FFmpeg binding in Settings.");
-			if (mismatch != loggedMismatch) {
-				loggedMismatch = mismatch;
-				Logger.Instance.Warn(FFmpegHelper.DescribeMismatch(mismatch));
-			}
+		string? hint = null;
+		if (nativeBindingOn() && !librariesExist() && canDownload()) {
+			string reason = findMismatch() is { } mismatch ? FFmpegHelper.DescribeMismatch(mismatch) : "FFmpeg's libraries were not found.";
+			hint = $"{reason} So every frame starts the FFmpeg program instead. Download {NativeBindingNeeds} here, or turn off the native FFmpeg binding in Settings to hide this message.";
 		}
-		if (message == NativeMismatchMessage && canDownload == CanDownloadForNativeBinding)
+		if (hint == NativeBindingHint)
 			return;
-		NativeMismatchMessage = message;
-		NativeBindingNeeds = mismatch?.Needed ?? string.Empty;
-		CanDownloadForNativeBinding = canDownload;
+		NativeBindingHint = hint;
 		Notify();
 	}
 

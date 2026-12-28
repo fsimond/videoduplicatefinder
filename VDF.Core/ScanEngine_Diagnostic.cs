@@ -61,12 +61,10 @@ namespace VDF.Core {
 				return "A scan is currently running. Stop or finish the scan before running the file pair test.";
 
 			// Same FFmpeg/FFprobe availability requirements as PrepareSearch()
-			if (!Settings.UseNativeFfmpegBinding && !FFmpegExists)
+			if (!CanDecode(Settings.UseNativeFfmpegBinding))
 				return "Cannot run test: FFmpeg was not found.";
 			if (!FFprobeExists)
 				return "Cannot run test: FFprobe was not found.";
-			if (Settings.UseNativeFfmpegBinding && !FFTools.FFmpegNative.FFmpegHelper.DoFFmpegLibraryFilesExist)
-				return $"Cannot run test: FFmpeg libraries were not found. {FFTools.FFmpegNative.FFmpegHelper.DescribeExpectedLibraries()}";
 
 			// PrepareSearch() applies these statics at scan start; the test has to do
 			// the same so sampling runs with the configured acceleration/arguments.

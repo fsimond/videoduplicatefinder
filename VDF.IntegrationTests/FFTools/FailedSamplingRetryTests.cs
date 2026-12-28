@@ -173,7 +173,7 @@ public sealed class FailedSamplingRetryTests(FfmpegFixture fixture) : ScanTestBa
 
 		var writer = new BinaryWriter(toWorker);
 		writer.Write((byte)DecodeWorkerProtocol.RequestKind.Thumbnail);
-		new DecodeConfig(FFHardwareAccelerationMode.none, Slowed(secondsPerFrame), FastAnalysisDecode: true, ExtendedLogging: false).Write(writer);
+		new DecodeConfig(FFHardwareAccelerationMode.none, Slowed(secondsPerFrame), FastAnalysisDecode: true, ExtendedLogging: false, FilesAtOnce: 1).Write(writer);
 		writer.Write(file);
 		writer.Write(TimeSpan.FromSeconds(1).Ticks);
 		writer.Write((byte)1); // gray

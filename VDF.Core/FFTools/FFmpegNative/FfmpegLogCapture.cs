@@ -31,18 +31,51 @@ namespace VDF.Core.FFTools.FFmpegNative {
 	/// last few warning/error lines per thread; <see cref="FfmpegEngine"/> appends them (and a
 	/// classified hint, see <see cref="FfmpegErrorClassifier"/>) to the failure it logs.
 	///
-	/// The buffer is <see cref="ThreadStaticAttribute">[ThreadStatic]</see> because the relevant
-	/// setup/decode errors are emitted synchronously on the calling worker thread; FFmpeg's own
-	/// internal decode threads (which would land in a different bucket) only emit frame-level
-	/// noise we do not need. The callback is global and installed once for the process.
+	/// Every thread that opens files has its own lines, since several files are decoded at once. What
+	/// the threads inside a decoder report belongs to the thread that opened it: the decoder leads there
+	/// (<see cref="ForDecoder"/>). The callback is global and installed once for the process.
 	/// </summary>
 	static unsafe class FfmpegLogCapture {
 		const int MaxLines = 8;
 		const int MaxLineLength = 1024;
 
-		[ThreadStatic] static string[]? _lines;
-		[ThreadStatic] static int _next;   // next write slot
-		[ThreadStatic] static int _count;  // valid entries (capped at MaxLines)
+		/// <summary>The last lines reported for one thread. The threads of its decoder may add some at the same time.</summary>
+		sealed class Lines {
+			readonly string[] items = new string[MaxLines];
+			int next;  // next write slot
+			int count; // valid entries (capped at MaxLines)
+
+			internal void Add(string line) {
+				lock (items) {
+					items[next] = line;
+					next = (next + 1) % MaxLines;
+					if (count < MaxLines)
+						count++;
+				}
+			}
+
+			internal void Clear() {
+				lock (items)
+					next = count = 0;
+			}
+
+			public override string ToString() {
+				lock (items) {
+					int start = (next - count + MaxLines) % MaxLines;
+					var sb = new StringBuilder();
+					for (int i = 0; i < count; i++) {
+						if (sb.Length > 0)
+							sb.Append(" | ");
+						sb.Append(items[(start + i) % MaxLines]);
+					}
+					return sb.ToString();
+				}
+			}
+		}
+
+		[ThreadStatic] static Lines? _mine;
+		static Lines Mine => _mine ??= new Lines();
+		static AVClass* _decoderClass;
 
 		static readonly object _installLock = new();
 		static bool _installed;
@@ -56,6 +89,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			lock (_installLock) {
 				if (_installed)
 					return;
+				_decoderClass = ffmpeg.avcodec_get_class();
 				_callback = LogCallback;
 				ffmpeg.av_log_set_callback(_callback);
 				_installed = true;
@@ -70,34 +104,29 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		/// <summary>Clears the current thread's captured lines.</summary>
-		internal static void Clear() {
-			_next = 0;
-			_count = 0;
-		}
+		internal static void Clear() => Mine.Clear();
 
 		/// <summary>
-		/// Returns the warning/error lines FFmpeg emitted on this thread since the last
+		/// For the <c>opaque</c> field of a decoder that this thread opens: libavcodec copies it to the
+		/// decoder's own threads, so their messages find the way to this thread's lines. To be freed
+		/// after the decoder.
+		/// </summary>
+		internal static GCHandle ForDecoder() => GCHandle.Alloc(Mine);
+
+		/// <summary>
+		/// Returns the warning/error lines FFmpeg emitted for this thread since the last
 		/// <see cref="Clear"/>, oldest first, joined by " | ". Empty when nothing was captured.
 		/// </summary>
-		internal static string GetRecent() {
-			if (_lines == null || _count == 0)
-				return string.Empty;
-			int start = (_next - _count + MaxLines) % MaxLines;
-			var sb = new StringBuilder();
-			for (int i = 0; i < _count; i++) {
-				if (sb.Length > 0)
-					sb.Append(" | ");
-				sb.Append(_lines[(start + i) % MaxLines]);
-			}
-			return sb.ToString();
-		}
+		internal static string GetRecent() => Mine.ToString();
 
 		/// <summary>
 		/// Stores one already-formatted log line, honoring the warning-or-worse level filter.
 		/// Split out from the native callback so the ring-buffer behavior is unit testable
 		/// without FFmpeg present.
 		/// </summary>
-		internal static void Record(int level, string? message) {
+		internal static void Record(int level, string? message) => Record(level, message, Mine);
+
+		static void Record(int level, string? message, Lines lines) {
 			// Lower numeric level == more severe; keep WARNING/ERROR/FATAL/PANIC, drop INFO and below.
 			if (level > ffmpeg.AV_LOG_WARNING)
 				return;
@@ -106,11 +135,17 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			string line = message.Trim();
 			if (line.Length == 0)
 				return;
-			_lines ??= new string[MaxLines];
-			_lines[_next] = line;
-			_next = (_next + 1) % MaxLines;
-			if (_count < MaxLines)
-				_count++;
+			lines.Add(line);
+		}
+
+		/// <summary>The lines that a message about <paramref name="avcl"/> belongs to.</summary>
+		static Lines OwnerOf(void* avcl) {
+			if (avcl != null && *(AVClass**)avcl == _decoderClass) {
+				void* opaque = ((AVCodecContext*)avcl)->opaque;
+				if (opaque != null && GCHandle.FromIntPtr((IntPtr)opaque).Target is Lines lines)
+					return lines;
+			}
+			return Mine;
 		}
 
 		static void LogCallback(void* avcl, int level, string fmt, byte* vl) {
@@ -121,7 +156,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				byte* line = stackalloc byte[MaxLineLength];
 				int printPrefix = 0;
 				ffmpeg.av_log_format_line2(avcl, level, fmt, vl, line, MaxLineLength, &printPrefix);
-				Record(level, Marshal.PtrToStringAnsi((IntPtr)line));
+				Record(level, Marshal.PtrToStringAnsi((IntPtr)line), OwnerOf(avcl));
 			}
 			catch {
 				// Swallow: capturing a diagnostic must not destabilize decoding.

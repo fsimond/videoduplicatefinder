@@ -75,15 +75,24 @@ namespace VDF.Core.FFTools {
 			HardwareAccelerationMode = settings.HardwareAccelerationMode;
 			CustomFFArguments = settings.CustomFFArguments;
 			FastAnalysisDecode = settings.FastAnalysisDecode;
-			bool isolate = settings.UseNativeFfmpegBinding && settings.IsolateNativeDecoding && DecodeWorker.DecodeWorkerPool.IsSupported;
+			// Without the libraries a worker could only report that they are missing: the FFmpeg program does it all.
+			bool native = settings.UseNativeFfmpegBinding && FFmpegNative.FFmpegHelper.DoFFmpegLibraryFilesExist;
+			bool isolate = native && settings.IsolateNativeDecoding && DecodeWorker.DecodeWorkerPool.IsSupported;
 			if (isolate) {
 				DecodeWorkers = DecodeWorker.DecodeWorkerPool.Shared;
 				DecodeWorkers.ResetAvailability();
 			}
 			else
 				DecodeWorkers = null;
-			UseNativeBinding = settings.UseNativeFfmpegBinding && !isolate;
+			UseNativeBinding = native && !isolate;
 		}
+
+		/// <summary>
+		/// The FFmpeg program's filter for a 32x32 comparison frame. The matrix is named because FFmpeg 9
+		/// converts HD video to BT.601 before it drops the colours, unlike older versions and the native
+		/// binding: this way all of them take the brightness as it is stored.
+		/// </summary>
+		const string GrayFrameFilter = "scale=32:32:flags=bicubic:in_color_matrix=bt601,format=gray";
 
 		internal static readonly string[] FastAnalysisDecodeArgs = {
 			"-skip_loop_filter:v", "all",
@@ -760,7 +769,7 @@ namespace VDF.Core.FFTools {
 				outputFormatArgs.AddRange(new[] { "-f", "rawvideo", "-pix_fmt", "rgb24" });
 			}
 			else if (isGrayByte) {
-				string vfChain = $"scale={N}:{N}:flags=bicubic,format=gray";
+				string vfChain = GrayFrameFilter;
 				if (userVfFilter != null) vfChain = $"{userVfFilter},{vfChain}";
 				filterChain = vfChain;
 				outputFormatArgs.AddRange(new[] { "-f", "rawvideo", "-pix_fmt", "gray" });
@@ -996,7 +1005,7 @@ namespace VDF.Core.FFTools {
 				psi.ArgumentList.Add("-filter_complex");
 				psi.ArgumentList.Add(
 					$"[{inputLabel}]split=2[g][r];" +
-					$"[g]scale={N}:{N}:flags=bicubic,format=gray[gout];" +
+					$"[g]{GrayFrameFilter}[gout];" +
 					$"[r]scale={AI.OnnxEmbedder.InputSide}:{AI.OnnxEmbedder.InputSide}:flags=bicubic,format=rgb24[rout]");
 				psi.ArgumentList.Add("-map"); psi.ArgumentList.Add("[gout]");
 				psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add("1");

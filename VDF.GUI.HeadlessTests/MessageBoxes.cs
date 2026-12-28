@@ -26,8 +26,9 @@ static class MessageBoxes {
 	/// <summary>
 	/// Waits for a command to end and answers its message boxes in order; there have to be exactly as many.
 	/// </summary>
+	/// <param name="answers">Null closes a box without an answer.</param>
 	/// <returns>The text of each box, with the name of the button in front that Enter would press.</returns>
-	public static async Task<string[]> Answer(Task command, params MessageBoxButtons[] answers) {
+	public static async Task<string[]> Answer(Task command, params MessageBoxButtons?[] answers) {
 		var (window, _) = HeadlessUi.Shell();
 		var texts = new List<string>();
 		while (!command.IsCompleted) {

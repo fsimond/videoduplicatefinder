@@ -14,6 +14,7 @@
 // */
 //
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using VDF.Core;
 using VDF.Core.FFTools;
@@ -121,20 +122,23 @@ public sealed class DecodeWorkerTests : IDisposable {
 		Assert.Same(cached, entry.grayBytes[cachedKey]);
 	}
 
+	string MakeWithSound(string name) {
+		string file = Path.Combine(_fixture.TempDir, name);
+		var psi = new ProcessStartInfo(FfmpegEngine.FFmpegPath,
+			$"-y -v error -f lavfi -i testsrc=size=160x120:rate=10:duration=20 -f lavfi -i \"sine=frequency=330:duration=20,volume=0.5\" " +
+			$"-f lavfi -i \"sine=frequency=523:duration=20\" -filter_complex \"[1:a][2:a]amix=inputs=2[a]\" -map 0:v -map \"[a]\" " +
+			$"-c:v libx264 -preset ultrafast -c:a aac -shortest \"{file}\"") { CreateNoWindow = true, UseShellExecute = false };
+		using var p = Process.Start(psi)!;
+		p.WaitForExit(60_000);
+		Skip.If(!File.Exists(file), "audio test clip not generated");
+		return file;
+	}
+
 	[SkippableFact]
 	public void AudioFingerprint_MatchesInProcessNative() {
 		SkipUnlessReady();
 		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
-		string file = Path.Combine(_fixture.TempDir, "worker-audio.mp4");
-		if (!File.Exists(file)) {
-			var psi = new System.Diagnostics.ProcessStartInfo(FfmpegEngine.FFmpegPath,
-				$"-y -v error -f lavfi -i testsrc=size=160x120:rate=10:duration=20 -f lavfi -i \"sine=frequency=330:duration=20,volume=0.5\" " +
-				$"-f lavfi -i \"sine=frequency=523:duration=20\" -filter_complex \"[1:a][2:a]amix=inputs=2[a]\" -map 0:v -map \"[a]\" " +
-				$"-c:v libx264 -preset ultrafast -c:a aac -shortest \"{file}\"") { CreateNoWindow = true, UseShellExecute = false };
-			using var p = System.Diagnostics.Process.Start(psi)!;
-			p.WaitForExit(60_000);
-		}
-		Skip.If(!File.Exists(file), "audio test clip not generated");
+		string file = MakeWithSound("worker-audio.mp4");
 
 		UseInProcessNative();
 		uint[]? reference = ChromaprintEngine.ExtractFingerprint(file, false);
@@ -209,6 +213,36 @@ public sealed class DecodeWorkerTests : IDisposable {
 		for (int i = 0; i < 5; i++)
 			Assert.NotNull(FfmpegEngine.GetThumbnail(settings, false));
 		Assert.Equal(started, _pool.StartedCount);
+	}
+
+	/// <summary>The workers read several files at the same time and share the processor, so each is told how many there are.</summary>
+	[SkippableFact]
+	public void Requests_SayHowManyFilesAreReadAtTheSameTime() {
+		SkipUnlessReady();
+		UseWorkers();
+		string file = MakeWithSound("worker-requests.mp4");
+		var filesAtOnce = new List<int>();
+
+		Assert.NotNull(_pool!.ExtractAudioFingerprints(file, [0], false, default, _ => {
+			filesAtOnce.Add(_pool.CurrentConfig(false).FilesAtOnce);
+			if (filesAtOnce.Count == 1)
+				Assert.NotNull(_pool.ExtractAudioFingerprints(file, [0], false, default, _ => filesAtOnce.Add(_pool.CurrentConfig(false).FilesAtOnce), out WorkerOutcome _));
+		}, out WorkerOutcome _));
+
+		Assert.Equal(1, filesAtOnce[0]);
+		Assert.Contains(2, filesAtOnce);
+		Assert.Equal(1, filesAtOnce[^1]);
+		Assert.Equal(0, _pool.CurrentConfig(false).FilesAtOnce);
+	}
+
+	/// <summary>The threads of a decoder can use the whole processor, but whoever works on the PC comes first.</summary>
+	[SkippableFact]
+	public void Worker_RunsAtALowerPriority() {
+		SkipUnlessReady();
+		using var worker = DecodeWorkerClient.Start(new ProcessStartInfo(FindCli()!, DecodeWorkerProtocol.WorkerArgument), TimeSpan.FromSeconds(30), out string? error);
+		Assert.True(worker != null, error);
+		using var process = Process.GetProcessById(worker.ProcessId);
+		Assert.Equal(ProcessPriorityClass.BelowNormal, process.PriorityClass);
 	}
 
 	[SkippableFact]
