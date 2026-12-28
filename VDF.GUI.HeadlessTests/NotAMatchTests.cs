@@ -14,11 +14,9 @@
 // */
 //
 
-using System.Reactive;
 using System.Reactive.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.VisualTree;
-using ReactiveUI;
 using VDF.Core;
 using VDF.Core.Utils;
 using VDF.GUI.Data;
@@ -28,69 +26,9 @@ using static VDF.GUI.Data.MessageBoxButtons;
 
 namespace VDF.GUI.HeadlessTests;
 
-/// <summary>
-/// What the user marked as "not a match" stays that way when another file joins the group. Works on the real main
-/// window with a database folder of its own; the files are real, but only the database knows their pictures.
-/// </summary>
-public sealed class NotAMatchTests : IDisposable {
-	readonly string dir = Directory.CreateTempSubdirectory("vdf-not-a-match-").FullName;
-
-	public void Dispose() => Directory.Delete(dir, true);
-
-	string PathOf(string name) => Path.Combine(dir, name + ".jpg");
+/// <summary>What the user marked as "not a match" stays that way when another file joins the group.</summary>
+public sealed class NotAMatchTests : PictureScans {
 	string MarksFile => Path.Combine(dir, "BlacklistedGroups.json");
-
-	Task Run(Func<MainWindowVM, Task> body, bool rememberDeleted = false) => HeadlessUi.Run(async () => {
-		var (_, vm) = HeadlessUi.Shell();
-		var settings = SettingsFile.Instance;
-		var before = (settings.CustomDatabaseFolder, settings.IncludeImages, settings.Percent, settings.GeneratePreviewThumbnails,
-			settings.BackupAfterListChanged, settings.RememberDeletedContent, settings.AutoCheckDeletedContentMatches);
-		try {
-			(settings.CustomDatabaseFolder, settings.IncludeImages, settings.Percent, settings.GeneratePreviewThumbnails) = (dir, true, 95, false);
-			(settings.BackupAfterListChanged, settings.RememberDeletedContent, settings.AutoCheckDeletedContentMatches) = (false, rememberDeleted, rememberDeleted);
-			Assert.True(await ScanEngine.LoadDatabase(dir));
-			DatabaseUtils.Database.Clear();
-			vm.Duplicates.Clear();
-			await body(vm);
-		}
-		finally {
-			vm.Duplicates.Clear();
-			vm.RebuildResultsList();
-			(settings.CustomDatabaseFolder, settings.IncludeImages, settings.Percent, settings.GeneratePreviewThumbnails,
-				settings.BackupAfterListChanged, settings.RememberDeletedContent, settings.AutoCheckDeletedContentMatches) = before;
-			DatabaseUtils.CustomDatabaseFolder = null;
-			DatabaseUtils.InvalidateDatabaseFolder();
-			DatabaseUtils.Database.Clear();
-			HeadlessUi.Pump();
-		}
-	});
-
-	/// <summary>The same picture for all, brightened by some levels: up to 12 levels apart, two of them match.</summary>
-	void Add(string name, int level, bool exists = true) {
-		if (exists)
-			File.WriteAllText(PathOf(name), name);
-		var frame = new byte[GrayBytesUtils.GrayByteValueLength];
-		new Random(1).NextBytes(frame);
-		for (int i = 0; i < frame.Length; i++)
-			frame[i] = (byte)(frame[i] / 2 + 32 + level);
-		var entry = new FileEntry { Path = PathOf(name), FileSize = 1000 + DatabaseUtils.Database.Count, IsImage = true, invalid = false, mediaInfo = new MediaInfo() };
-		entry.grayBytes[0] = frame;
-		DatabaseUtils.Database.Add(entry);
-	}
-
-	/// <summary>What the button does after its questions. Needs no FFmpeg.</summary>
-	static async Task<string> Compare(MainWindowVM vm) {
-		vm.Duplicates.Clear();
-		vm.IsReadyToCompare = false;
-		vm.SyncCoreSettings();
-		vm.Scanner.StartCompare();
-		for (var end = DateTime.UtcNow.AddSeconds(20); !vm.IsReadyToCompare; await Task.Delay(5))
-			Assert.True(DateTime.UtcNow < end, vm.Scanner.AbortReason ?? "The scan does not end.");
-		return Names(vm.Duplicates);
-	}
-
-	static string Names(IEnumerable<DuplicateItemVM> files) => string.Join(' ', files.Select(d => Path.GetFileNameWithoutExtension(d.ItemInfo.Path)).Order());
-	static string Checked(MainWindowVM vm) => Names(vm.Duplicates.Where(d => d.Checked));
 
 	/// <summary>Two files that the user said are different, and new ones that could be copies of either, rather of b.</summary>
 	async Task ListANewFileWithMarkedOnes(MainWindowVM vm, params string[] names) {
@@ -128,37 +66,7 @@ public sealed class NotAMatchTests : IDisposable {
 	public Task CommandsThatKeepOneFile_DoNotCheckMarkedOnes(string command) => Run(async vm => {
 		await ListANewFileWithMarkedOnes(vm, "copy", "copy2");
 		foreach (DuplicateItemVM keep in vm.Duplicates.ToList()) {
-			vm.ClearCheckedItemsCommand.Execute().Subscribe();
-			keep.Checked = true; // by another command before
-			// Each command prefers this one for a reason of its own, some because it is the first.
-			vm.Duplicates.Remove(keep);
-			vm.Duplicates.Insert(0, keep);
-			foreach (DuplicateItemVM file in vm.Duplicates) {
-				bool isBetter = file == keep && command != nameof(MainWindowVM.CheckWhenIdenticalCommand);
-				file.ItemInfo.DateCreated = file.ItemInfo.DateModified = new DateTime(2020, 1, !isBetter ? 10 : command == nameof(MainWindowVM.CheckOldestCommand) ? 20 : 1);
-				file.ItemInfo.SizeLong = isBetter ? 1 : 100;
-				file.ItemInfo.FrameSizeInt = isBetter ? 200 : 100;
-			}
-			vm.RebuildResultsList();
-
-			switch (command) {
-			case nameof(MainWindowVM.KeepBestInGroup):
-				vm.KeepBestInGroup(keep.ItemInfo.GroupId);
-				break;
-			case nameof(MainWindowVM.RunCustomSelection):
-				vm.RunCustomSelection(new CustomSelectionData { IgnoreGroupsWithCheckedItems = false });
-				break;
-			case nameof(MainWindowVM.KeepHighlightedAndAdvanceCommand):
-				var selection = vm.NewResultsSelectionProvider;
-				vm.NewResultsSelectionProvider = () => [keep];
-				vm.KeepHighlightedAndAdvanceCommand.Execute().Subscribe();
-				vm.NewResultsSelectionProvider = selection;
-				break;
-			default:
-				((ReactiveCommand<Unit, Unit>)typeof(MainWindowVM).GetProperty(command)!.GetValue(vm)!).Execute().Subscribe();
-				break;
-			}
-
+			KeepOne(vm, command, keep);
 			Assert.Equal(Names(vm.Duplicates.Where(d => d != keep && Names([d]).StartsWith("copy"))), Checked(vm));
 		}
 	});

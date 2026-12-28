@@ -139,6 +139,25 @@ public class ResultFormatterTests {
 		Assert.Equal(["None", "Incomplete"], json.RootElement[0].GetProperty("Items").EnumerateArray().Select(i => i.GetProperty("Flags").ToString()));
 	}
 
+	/// <summary>"mark" reads the JSON again, and has to know which files match each other.</summary>
+	[Fact]
+	public void FilesThatMatchOnlySome_AreMarkedInTextAndJson() {
+		DuplicateItem a = MakeItem(Group1, path: "/test/a.mp4"), b = MakeItem(Group1, path: "/test/b.mp4"), c = MakeItem(Group1, path: "/test/c.mp4");
+		string[] Lines() => ResultFormatter.Format([a, b, c], OutputFormat.Text).ReplaceLineEndings("\n").Split('\n');
+		string Json() => ResultFormatter.Format([a, b, c], OutputFormat.Json);
+		Assert.DoesNotContain(Lines(), line => line.Contains("[matches"));
+		Assert.DoesNotContain("InGroup", Json()); // nothing more to write for all the usual groups
+		Assert.DoesNotContain("Matches", Json());
+
+		(a.NumberInGroup, b.NumberInGroup, c.NumberInGroup) = (1, 2, 3);
+		c.MatchesOnly = [2];
+
+		Assert.Equal(["/test/c.mp4 [matches 1 of 2]"], Lines().Where(line => line.Contains("[matches")).Select(line => line[line.IndexOf('/')..]));
+		var read = JsonSerializer.Deserialize(Json(), CliJsonContext.Default.ListDuplicateGroup)!.Single().Items.ToDictionary(item => item.Path);
+		Assert.True(read["/test/a.mp4"].Matches(read["/test/b.mp4"]) && read["/test/b.mp4"].Matches(read["/test/c.mp4"]));
+		Assert.False(read["/test/a.mp4"].Matches(read["/test/c.mp4"]));
+	}
+
 	// #899: the track languages are the last two CSV columns ("GER, ENG" stays one field),
 	// part of the text output's detail line, and plain properties in the JSON.
 	[Fact]

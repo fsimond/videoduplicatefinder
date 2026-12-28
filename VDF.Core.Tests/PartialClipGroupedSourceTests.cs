@@ -105,6 +105,35 @@ public class PartialClipGroupedSourceTests : IDisposable {
 		Assert.Equal(3, engine.Duplicates.Count);
 	}
 
+	/// <summary>A group can contain files that match only some of the others. Not all of them can take the place of the clip.</summary>
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void ClipOfAGroupWithDifferentFiles_MatchesTheOnesOfItsSource(bool sourceIsOutlier) {
+		var engine = NewEngine();
+		FileEntry source = Add("a", "source.mp4", 30, SourceFingerprint), clip = Add("a", "clip.mp4", 9, ClipFingerprint), secondClip = Add("a", "clip2.mp4", 8, ClipFingerprint[1..]);
+		FileEntry[] others = new[] { "copy", "similar", "different" }.Select(name => Add("b", name + ".mp4", 20, [])).ToArray(); // without sound: no sources
+		GroupAsFullDuplicates(engine, [source, .. others]);
+		DuplicateItem Item(string name) => engine.Duplicates.Single(d => Path.GetFileNameWithoutExtension(d.Path) == name);
+		foreach (var (name, i) in new[] { "source", "copy", "similar", "different" }.Select((name, i) => (name, i)))
+			Item(name).NumberInGroup = i + 1;
+		// The last one matches only the third one, which matches all.
+		Item(sourceIsOutlier ? "source" : "different").MatchesOnly = sourceIsOutlier ? [2, 3] : [3];
+		if (!sourceIsOutlier)
+			Item("similar").MatchesOnly = [1, 2, 4];
+
+		engine.ScanForPartialDuplicates();
+
+		string[] Matching(string name) => engine.Duplicates.Where(d => d.Matches(Item(name))).Select(d => Path.GetFileNameWithoutExtension(d.Path)).Where(n => n != name).Order().ToArray();
+		Assert.Equal(6, engine.Duplicates.Count);
+		Assert.Equal(["copy", "similar", "source"], Matching("clip"));
+		Assert.Equal(["copy", "similar", "source"], Matching("clip2")); // the clips can be from different parts
+		Assert.Equal(sourceIsOutlier ? ["copy", "similar"] : ["similar"], Matching("different"));
+		Assert.Equal(sourceIsOutlier ? "source 4" : "different 1", string.Join(", ", DuplicateItem.CountMatchesOfOutliers(engine.Duplicates).Select(o => $"{Path.GetFileNameWithoutExtension(o.Key.Path)} {o.Value}")));
+		Assert.Equal([5, 6], new[] { "clip", "clip2" }.Select(name => Item(name).NumberInGroup).Order());
+		Assert.All(new[] { "clip", "clip2" }, name => Assert.Equal([1, 2, 3], Item(name).MatchesOnly!));
+	}
+
 	/// <summary>
 	/// The folder gate runs per pair: with "different folders only", the longest member may
 	/// share the clip's folder while its copy does not. The clip must still be found.

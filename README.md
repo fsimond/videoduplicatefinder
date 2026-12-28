@@ -233,11 +233,13 @@ Available `--action` strategies:
 | `100-percent-only` | Only acts on 100% identical groups |
 
 > **Note:** Automatic deletion is not recommended. Always review results with `--dry-run` first. A group can
-> contain files that only match some of the others, so the file that is kept need not be a copy of all of them.
+> contain files that match only some of the others; the text output marks them, for example with
+> `[matches 1 of 2]`. Only files that match one that is kept are deleted, so more than one file of such a group
+> can stay.
 
-Before VDF deletes a file, it checks that another file of the group is still there, and that it is not
-the same file under a second path (a junction, or a network path next to a drive letter). If there is
-none, the file stays. `--delete` never deletes for good: files that the trash does not take, such as those
+Before VDF deletes a file, it checks that another file of the group that matches it is still there, and that
+it is not the same file under a second path (a junction, or a network path next to a drive letter). If there
+is none, the file stays. `--delete` never deletes for good: files that the trash does not take, such as those
 on network drives, stay as well. Every file that stays is listed, and the exit code is then 1.
 
 ---

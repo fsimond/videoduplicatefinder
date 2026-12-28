@@ -15,6 +15,7 @@
 //
 
 using VDF.Core.Utils;
+using VDF.Core.ViewModels;
 using static VDF.Core.Utils.DiskDeletion;
 
 namespace VDF.Core.Tests;
@@ -234,6 +235,26 @@ public class DiskDeletionTests {
 		Assert.StartsWith("a Failed: every file of the group is selected", Assert.Single(disk.Run(Mode.HardLink, ["a"], [])));
 		Assert.Equal(["a LastCopy"], disk.Run(Mode.SymbolicLink, ["a"], ["offline"], allowLastCopy: true));
 		Assert.Empty(disk.Log);
+	}
+
+	/// <summary>A group can contain files that match only some of the others.</summary>
+	[Fact]
+	public void KeptFiles_AreTheOnesThatMatch() {
+		static DuplicateItem Item(string path, int number, params int[]? matchesOnly) => new() { Path = path, NumberInGroup = number, MatchesOnly = matchesOnly };
+		DuplicateItem a = Item("a", 1, null), b = Item("b", 2, null), odd = Item("odd", 3, 2);
+		string Kept(Mode mode, DuplicateItem item, params DuplicateItem[] staying) => string.Join(" ", DiskDeletion.KeptFor(item, staying, mode));
+
+		foreach (Mode mode in Enum.GetValues<Mode>()) {
+			Assert.Equal("b", Kept(mode, odd, a, b));
+			Assert.Equal("b", Kept(mode, a, odd, b));
+			Assert.Equal("a odd", Kept(mode, b, a, odd)); // the preferred one first
+			Assert.Equal("", Kept(mode, odd));
+		}
+		// The user chose to delete it, although no copy of it stays. But a link would lead to another video.
+		Assert.Equal("a", Kept(Mode.Trash, odd, a));
+		Assert.Equal("a", Kept(Mode.Permanently, odd, a));
+		Assert.Equal("", Kept(Mode.SymbolicLink, odd, a));
+		Assert.Equal("", Kept(Mode.HardLink, odd, a));
 	}
 
 	// ── Dry run ─────────────────────────────────────────────────────────

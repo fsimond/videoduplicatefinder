@@ -109,6 +109,87 @@ namespace VDF.GUI.Tests {
 			Assert.Equal(new[] { in1, in2 }, plan.ToCheck);
 		}
 
+		// ---- files that match only some of their group (they can be the only copy of another video) ----
+
+		/// <summary>Gives the files their numbers in the group, as the scan does. The last ones only match the given numbers.</summary>
+		static void MatchOnly(DuplicateItemVM[] group, params int[][] matchesOfTheLast) {
+			for (int i = 0; i < group.Length; i++) {
+				group[i].ItemInfo.NumberInGroup = i + 1;
+				int last = i - (group.Length - matchesOfTheLast.Length);
+				if (last >= 0) group[i].ItemInfo.MatchesOnly = matchesOfTheLast[last];
+			}
+		}
+
+		[Fact]
+		public void FilesThatDoNotMatchTheKeeper_GetAKeeperOfTheirOwn() {
+			var g = Guid.NewGuid();
+			var a = Item(g, @"D:\Media\a.mp4", created: new DateTime(2024, 1, 1));
+			var b = Item(g, @"D:\Media\b.mp4", created: new DateTime(2023, 1, 1));
+			var c = Item(g, @"D:\Media\c.mp4", created: new DateTime(2021, 1, 1));
+			var d = Item(g, @"D:\Media\d.mp4", created: new DateTime(2022, 1, 1));
+			MatchOnly([a, b, c, d], [2, 4], [2, 3]);
+
+			var plan = MainWindowVM.ComputeCustomSelection(new[] { a, b, c, d }, Data());
+			Assert.Equal(new[] { a, c }, plan.Keepers);
+			Assert.Equal(new[] { b, d }, plan.ToCheck);
+
+			// The newest one is kept, here too.
+			plan = MainWindowVM.ComputeCustomSelection(new[] { a, b, c, d }, Data(s => s.DateTimeSelection = 2));
+			Assert.Equal(new[] { a, d }, plan.Keepers);
+			Assert.Equal(new[] { b, c }, plan.ToCheck);
+		}
+
+		[Fact]
+		public void PartialGroupMatch_ChecksOnlyFilesThatMatchASurvivorOrAKeeper() {
+			var g = Guid.NewGuid();
+			var outside = Item(g, @"E:\Keep\a.mp4");
+			var copy = Item(g, @"D:\Wipe\a.mp4");
+			var other1 = Item(g, @"D:\Wipe\b.mp4");
+			var other2 = Item(g, @"D:\Wipe\c.mp4");
+			MatchOnly([outside, copy, other1, other2], [2, 4], [2, 3]);
+
+			var plan = MainWindowVM.ComputeCustomSelection(new[] { outside, copy, other1, other2 },
+				Data(d => d.PathContains.Add(@"*D:\Wipe*")));
+
+			Assert.Equal(new[] { other1 }, plan.Keepers);
+			Assert.Equal(new[] { copy, other2 }, plan.ToCheck);
+		}
+
+		/// <summary>The newest file of a group can be a clip of the others, or a download that was cut off.</summary>
+		[Theory]
+		[InlineData(VDF.Core.DuplicateFlags.PartialClip)]
+		[InlineData(VDF.Core.DuplicateFlags.Incomplete)]
+		public void ClipsAndDamagedFiles_AreNotKeptInPlaceOfTheVideo(VDF.Core.DuplicateFlags flag) {
+			var g = Guid.NewGuid();
+			var video = Item(g, @"D:\Wipe\video.mp4", created: new DateTime(2018, 1, 1));
+			var other = Item(g, @"E:\Keep\other.mp4", created: new DateTime(2024, 1, 1));
+			other.ItemInfo.Flags = flag;
+
+			foreach (int dates in new[] { 0, 1, 2 })
+				foreach (var items in new[] { new[] { video, other }, [other, video] }) {
+					var plan = MainWindowVM.ComputeCustomSelection(items, Data(d => d.DateTimeSelection = dates));
+					Assert.Equal(new[] { video }, plan.Keepers);
+					Assert.Equal(new[] { other }, plan.ToCheck);
+				}
+		}
+
+		[Theory]
+		[InlineData(VDF.Core.DuplicateFlags.PartialClip)]
+		[InlineData(VDF.Core.DuplicateFlags.Incomplete)]
+		public void PartialGroupMatch_DoesNotLeaveOnlyAClipOrDamagedFile(VDF.Core.DuplicateFlags flag) {
+			var g = Guid.NewGuid();
+			var video = Item(g, @"D:\Wipe\video.mp4");
+			var damaged = Item(g, @"D:\Wipe\damaged.mp4");
+			var other = Item(g, @"E:\Keep\other.mp4");
+			damaged.ItemInfo.Flags = VDF.Core.DuplicateFlags.Incomplete;
+			other.ItemInfo.Flags = flag;
+
+			Assert.Equal(new[] { damaged }, MainWindowVM.ComputeCustomSelection(new[] { video, damaged, other }, Data(d => d.PathContains.Add(@"*D:\Wipe*"))).ToCheck);
+			Assert.Equal(new[] { other }, MainWindowVM.ComputeCustomSelection(new[] { video, damaged, other }, Data(d => d.PathContains.Add(@"*E:\Keep*"))).ToCheck);
+			// One damaged file is as good as another.
+			Assert.Equal(other.ItemInfo.IsIncomplete ? 1 : 0, MainWindowVM.ComputeCustomSelection(new[] { damaged, other }, Data(d => d.PathContains.Add(@"*D:\Wipe*"))).ToCheck.Count);
+		}
+
 		// ---- Windows path patterns (backslash escape regression) ----
 
 		[Fact]

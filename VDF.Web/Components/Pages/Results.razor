@@ -105,7 +105,7 @@ else {
     @* Link panel *@
     @if (_showLinkPanel) {
         <div class="action-panel">
-            <span>Replace each selected file with a link to the best remaining file of its group:</span>
+            <span>Replace each selected file with a link to the best remaining file of its group that matches it:</span>
             <label><input type="radio" name="linktype" checked="@(!_linkHard)" @onchange="() => _linkHard = false" /> Symlink</label>
             <label><input type="radio" name="linktype" checked="@_linkHard" @onchange="() => _linkHard = true" /> Hardlink (same volume only)</label>
             <button class="primary" @onclick="CreateLinksSelected" disabled="@Scan.FileOpRunning">Create links for @selection.Count file(s)</button>
@@ -143,6 +143,7 @@ else {
         int groupIndex = renderIndex++;
         int hiddenCount = sortedItems.Count - shownItems.Count;
         var hoveredMetric = _hoveredMetrics.GetValueOrDefault(groupId);
+        var outliers = DuplicateItem.CountMatchesOfOutliers(sortedItems);
 
         <div class="dup-group @(groupIndex == _focusedGroup ? "focused" : "")" @key="groupId">
             <div class="dup-group-header">
@@ -168,7 +169,7 @@ else {
                     </select>
                     <button class="compare-btn" @onclick="() => OpenCompare(sortedItems)" title="Compare fullsize">Compare</button>
                     <button class="metadata-btn" @onclick="() => OpenMetadata(sortedItems)" title="Compare every metadata tag of these files">Metadata</button>
-                    <button @onclick="() => KeepBest(shownItems)" title="Select all except best quality">Keep Best</button>
+                    <button @onclick="() => KeepBest(shownItems)" title="Select every file that matches one of better quality">Keep Best</button>
                     <button class="collapse-toggle" @onclick="() => ToggleCollapse(groupId)" title="@(isCollapsed ? "Expand" : "Collapse")">
                         @(isCollapsed ? "\u25B6" : "\u25BC")
                     </button>
@@ -307,6 +308,9 @@ else {
                                     }
                                     @if (item.IsIncomplete) {
                                         <span class="badge-incomplete" title="Some moments of this file cannot be read: it is damaged, was not copied or downloaded completely, or its picture ends before the sound. Keep Best and the Select menu keep a complete file instead.">incomplete</span>
+                                    }
+                                    @if (outliers.TryGetValue(item, out int matches)) {
+                                        <span class="badge-outlier" title="@OutlierTitle(item, sortedItems)">matches @matches of @(sortedItems.Count - 1)</span>
                                     }
                                     @if (item.Flags.HasFlag(VDF.Core.DuplicateFlags.PartialClip)) {
                                         <span class="badge-partial-clip">partial clip @item.PartialClipOffsetDisplay</span>
@@ -886,17 +890,19 @@ else {
     // === QoL: Keep Best ===
     void KeepBest(List<DuplicateItem> items) => SelectAllButKeeper(items, PickHighestQuality);
 
-    // Leaves the files alone when none of those on disk can take the place of the others.
+    // Leaves files alone when none of those on disk can take their place. Not all files of a group match each other.
     void SelectAllButKeeper(List<DuplicateItem> items, Func<IList<DuplicateItem>, DuplicateItem> pick) {
         if (items.Count < 2) return;
-        var keeper = VDF.Core.Utils.QualityRanker.PickAvailable(items, d => d, pick);
-        if (keeper == null) return;
-        foreach (var item in items) {
-            if (item.Path == keeper.Path)
-                _selected.Remove(item);
-            else
-                _selected.Add(item);
-        }
+        var (keep, delete) = VDF.Core.Utils.QualityRanker.SplitGroup(items, d => d, pick);
+        _selected.ExceptWith(keep);
+        _selected.UnionWith(delete);
+    }
+
+    static string OutlierTitle(DuplicateItem item, List<DuplicateItem> group) {
+        const int Shown = 5;
+        var names = group.Where(other => other != item && !other.Matches(item)).Take(Shown + 1).Select(other => System.IO.Path.GetFileName(other.Path)).ToList();
+        if (names.Count > Shown) names[Shown] = "…";
+        return "This file matches only some of the other files in its group, or none of them. Keep Best and the Select menu only select it when a file that matches it stays. It does not match: " + string.Join(", ", names);
     }
 
     // === QoL: Sort Within Group ===

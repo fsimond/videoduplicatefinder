@@ -351,6 +351,7 @@ public class ContrastTests {
 				var vm = ResultsFixture.CreatePopulatedViewModel();
 				vm.Duplicates[1].Checked = true;
 				vm.Duplicates[3].ItemInfo.Flags = VDF.Core.DuplicateFlags.Incomplete;
+				(vm.Duplicates[2].ItemInfo.NumberInGroup, vm.Duplicates[3].ItemInfo.NumberInGroup, vm.Duplicates[3].ItemInfo.MatchesOnly) = (1, 2, []);
 				vm.ToggleItemDetailsCommand.Execute(vm.Duplicates[0]).Subscribe();
 				return (new DuplicateResultsView { DataContext = vm }, () => { });
 			}

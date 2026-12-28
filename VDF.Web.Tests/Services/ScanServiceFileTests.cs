@@ -147,6 +147,43 @@ public sealed class ScanServiceFileTests : IDisposable {
 		Assert.DoesNotContain(file, scan.Duplicates);
 	}
 
+	/// <summary>A group can contain a file that matches only some of the others: here x and y do not match each other.</summary>
+	(DuplicateItem X, DuplicateItem Between, DuplicateItem Y) AddThree() {
+		DuplicateItem x = Add("x.mp4", similarity: 99f), between = Add("between.mp4", similarity: 95f), y = Add("y.mp4", similarity: 90f);
+		(x.NumberInGroup, between.NumberInGroup, y.NumberInGroup) = (1, 2, 3);
+		y.MatchesOnly = [2];
+		return (x, between, y);
+	}
+
+	[Fact]
+	public async Task Links_LeadOnlyToAFileThatMatches() {
+		var (x, between, y) = AddThree();
+
+		var result = await scan.CreateLinksAsync([y], hardLinks: true);
+		Assert.Equal((1, 0), (result.Done, result.Failed));
+		Assert.True(HardLinkUtils.AreSameFile(y.Path, between.Path)); // x is more similar, but not to y
+
+		scan.Engine.Duplicates.Clear();
+		(x, between, y) = AddThree();
+		result = await scan.CreateLinksAsync([y, between], hardLinks: true);
+		Assert.Equal((1, 1), (result.Done, result.Failed));
+		Assert.True(HardLinkUtils.AreSameFile(between.Path, x.Path));
+		Assert.Contains("y.mp4: every file of the group is selected or does not match it", Assert.Single(result.Errors));
+		Assert.Equal("y.mp4", File.ReadAllText(y.Path));
+	}
+
+	[Fact]
+	public async Task Delete_LeavesAFile_WhenTheOneThatMatchesItIsGone() {
+		var (x, between, y) = AddThree();
+		File.Delete(between.Path);
+
+		var result = await scan.DeleteItemsAsync([y], permanent: true);
+
+		Assert.Equal((0, 1), (result.Done, result.Failed));
+		Assert.Contains("no other copy was found", Assert.Single(result.Errors));
+		Assert.True(File.Exists(y.Path) && File.Exists(x.Path));
+	}
+
 	[Theory]
 	[InlineData(true)]
 	[InlineData(false)]

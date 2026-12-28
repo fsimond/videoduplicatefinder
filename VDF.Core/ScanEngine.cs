@@ -1704,10 +1704,10 @@ namespace VDF.Core {
 			// The lower number first, like in the comparison.
 			bool AreAlike(int a, int b) => IsDuplicateForGrouping(files[Math.Min(a, b)], files[Math.Max(a, b)]);
 
-			// The better one of the two comparisons, null when both or the user say that the files differ.
-			FileMatch? GetMatch(int file, int other) {
-				if (Differ(file, other))
-					return null;
+			FileMatch? GetMatch(int file, int other) => Differ(file, other) ? null : Compare(file, other);
+
+			// The better one of the two comparisons, null when both say that the files differ.
+			FileMatch? Compare(int file, int other) {
 				FileEntry a = files[Math.Min(file, other)], b = files[Math.Max(file, other)];
 				var flipped = Settings.CompareHorizontallyFlipped ? GetGroupingFlip(a) : default;
 				bool isMatch = TryCheckDuplicate(a, b, flipped.Gray, flipped.PHashes, out float difference, out DuplicateFlags flags);
@@ -1719,17 +1719,26 @@ namespace VDF.Core {
 			// The similarity of a file is the one to the main file of its group, the most complete one that has the
 			// most in common with the others. So 100% for all of them means that they are all the same. A file
 			// that does not match the main file shows its best match, like the main file itself.
+			// What the user said about them does not count for MatchesOnly, because that can change.
 			List<DuplicateItem> CreateItems(int[] group) {
 				IReadOnlyList<int> some = MatchGroups.Sample(group);
 				int main = some.Select(file => (File: file, Matches: some.Select(other => GetMatch(file, other)).OfType<FileMatch>().ToList()))
 					.OrderByDescending(f => ReadableFrames(f.File)).ThenByDescending(f => f.Matches.Count).ThenBy(f => f.Matches.Sum(m => m.Difference))
 					.First().File;
 				var groupId = Guid.NewGuid();
-				return group.Select(file => {
+				List<DuplicateItem> items = group.Select(file => {
 					FileMatch? match = file == main ? null : GetMatch(file, main);
 					match ??= group.Where(other => other != file).Select(other => GetMatch(file, other)).Min();
 					return new DuplicateItem(files[file], match?.Difference ?? 1f, groupId, file == main ? DuplicateFlags.None : match?.Flags ?? DuplicateFlags.None);
 				}).ToList();
+
+				Dictionary<int, int[]> outliers = MatchGroups.FindOutliers(group, main, (file, other) => Compare(file, other) != null,
+					file => matches.Of(file).Concat(acrossFullSecond.Of(file)).Select(m => m.Other));
+				for (int i = 0; i < items.Count && outliers.Count > 0; i++) {
+					items[i].NumberInGroup = i + 1;
+					items[i].MatchesOnly = outliers.GetValueOrDefault(group[i])?.Select(other => Array.BinarySearch(group, other) + 1).ToArray();
+				}
+				return items;
 			}
 		}
 
@@ -2748,6 +2757,8 @@ namespace VDF.Core {
 			Func<FileEntry, FileEntry, DuplicateFlags> getClipFlags,
 			Action<FileEntry, FileEntry, float, double> logMatch) {
 			var addedSources = new HashSet<int>();
+			Dictionary<Guid, List<DuplicateItem>> groupsWithOutliers = Duplicates.GroupBy(d => d.GroupId)
+				.Where(g => g.Any(d => d.MatchesOnly != null)).ToDictionary(g => g.Key, g => g.ToList());
 			int hidden = 0;
 			foreach (var (si, ci, sim, offsetSec, assignedGroupId) in assignments) {
 				FileEntry source = videos[si];
@@ -2766,9 +2777,20 @@ namespace VDF.Core {
 				else if (addedSources.Add(si))
 					Duplicates.Add(new DuplicateItem(source, 0f, groupId, DuplicateFlags.None));
 
-				Duplicates.Add(new DuplicateItem(clip, 1f - sim, groupId, getClipFlags(source, clip)) {
+				var item = new DuplicateItem(clip, 1f - sim, groupId, getClipFlags(source, clip)) {
 					PartialClipOffset = TimeSpan.FromSeconds(offsetSec)
-				});
+				};
+				Duplicates.Add(item);
+				if (groupsWithOutliers.TryGetValue(groupId, out List<DuplicateItem>? members)) {
+					// It matches the video that it is from, and the ones that this matches.
+					DuplicateItem whole = members.First(m => PathComparer.ForCurrentPlatform.Equals(m.Path, source.Path));
+					List<DuplicateItem> matching = members.Where(m => !m.IsPartialClip && (m == whole || m.Matches(whole))).ToList();
+					item.NumberInGroup = members.Max(m => m.NumberInGroup) + 1;
+					item.MatchesOnly = matching.Select(m => m.NumberInGroup).ToArray();
+					foreach (DuplicateItem outlier in matching.Where(m => m.MatchesOnly != null))
+						outlier.MatchesOnly = [.. outlier.MatchesOnly!, item.NumberInGroup];
+					members.Add(item);
+				}
 			}
 			if (hidden > 0)
 				Logger.Instance.Info($"Marked as 'not a match': {hidden:N0} clip(s) are not shown.");

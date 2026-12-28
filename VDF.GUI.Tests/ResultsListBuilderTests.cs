@@ -219,6 +219,38 @@ namespace VDF.GUI.Tests {
 			Assert.Null(result.Groups[0].Rows.Single(r => !r.IsBest).BestTooltip);
 		}
 
+		/// <summary>A matches b, b matches c, but a does not match c.</summary>
+		[Fact]
+		public void FileThatMatchesOnlySome_SaysHowManyAndWhichNot() {
+			Guid g = Guid.NewGuid();
+			var files = "abcdefghi".Select(name => Item(g, Path.Combine("v", name + ".mp4"))).ToArray();
+			ResultsItemRow[] Rows(int count, int[] matchesOfTheLast) {
+				for (int i = 0; i < files.Length; i++) {
+					files[i].ItemInfo.NumberInGroup = i + 1;
+					files[i].ItemInfo.MatchesOnly = i == count - 1 ? matchesOfTheLast : null;
+				}
+				return ResultsListBuilder.Build(Request(files[..count])).Groups.Single().Rows.OrderBy(r => r.Item.ItemInfo.Path).ToArray();
+			}
+
+			var rows = Rows(3, [2]);
+			Assert.Equal([null, null, "Matches 1 of 2"], rows.Select(r => r.MatchesSomeText));
+			Assert.Equal([false, false, true], rows.Select(r => r.AccessibleName.Contains(", Matches 1 of 2")));
+			Assert.Null(rows[0].MatchesSomeTooltip);
+			Assert.Equal("It does not match: a.mp4", rows[2].MatchesSomeTooltip);
+
+			// Too many names are no help.
+			string[] names = Rows(7, [2])[6].MatchesSomeTooltip!.ReplaceLineEndings("\n").Split('\n');
+			Assert.Equal(5, names.Length);
+			Assert.Contains("f.mp4", names[4]);
+			names = Rows(9, [2])[8].MatchesSomeTooltip!.ReplaceLineEndings("\n").Split('\n');
+			Assert.Equal(6, names.Length);
+			Assert.Equal("…", names[5]);
+
+			// It matches the only other one that the filter leaves.
+			var filtered = ResultsListBuilder.Build(Request(files[1], files[8]));
+			Assert.All(filtered.Groups.Single().Rows, r => Assert.Null(r.MatchesSomeText));
+		}
+
 		[Fact]
 		public void PickBest_SkipsSingletonGroups() {
 			Guid g = Guid.NewGuid();

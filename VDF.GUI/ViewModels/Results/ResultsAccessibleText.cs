@@ -49,7 +49,7 @@ namespace VDF.GUI.ViewModels {
 	public static class ResultsAccessibleText {
 
 		public static string DescribeItem(DuplicateItem info, bool isBest, bool isTombstone, bool isOffline,
-			RowSpeechWords words, CultureInfo culture, bool isMarked = false) {
+			RowSpeechWords words, CultureInfo culture, bool isMarked = false, string? matchesSome = null) {
 			var parts = new List<string> {
 				Path.GetFileName(info.Path),
 				Data.ResultsBadgeRules.FormatSimilarity(info.Similarity, culture),
@@ -63,6 +63,7 @@ namespace VDF.GUI.ViewModels {
 			if (info.IsAiMatched) parts.Add(words.AiMatched);
 			if (info.IsIncomplete) parts.Add(words.Incomplete);
 			if (isMarked) parts.Add(words.NotAMatch);
+			if (matchesSome != null) parts.Add(matchesSome);
 			if (isTombstone) parts.Add(words.AlreadyDeleted);
 			if (isOffline) parts.Add(words.Offline);
 			string? folder = Path.GetDirectoryName(info.Path);

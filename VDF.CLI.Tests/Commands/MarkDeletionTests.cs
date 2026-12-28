@@ -77,6 +77,34 @@ public sealed class MarkDeletionTests : IDisposable {
 		Assert.Equal(["kept.mp4"], Left);
 	}
 
+	/// <summary>Another file of the group that is still there is no reason to delete a file when the two do not match.</summary>
+	[Fact]
+	public async Task WithoutAMatchingFile_NothingIsDeleted() {
+		DuplicateItem kept = Item("kept.mp4", 3, onDisk: false), copy = Item("copy.mp4", 2), other = Item("other.mp4", 1);
+		(kept.NumberInGroup, copy.NumberInGroup, other.NumberInGroup) = (1, 2, 3);
+		other.MatchesOnly = [1];
+
+		Assert.Equal(1, await Delete([kept, copy, other], [copy]));
+		Assert.Equal(["copy.mp4", "other.mp4"], Left);
+
+		File.WriteAllText(kept.Path, "is back");
+		Assert.Equal(0, await Delete([kept, copy, other], [copy]));
+		Assert.Equal(["kept.mp4", "other.mp4"], Left);
+	}
+
+	[Fact]
+	public void CountWithoutMatch_DoesNotCountFilesThatStayForAnotherReason() {
+		DuplicateItem kept = Item("kept.mp4", 4), copy = Item("copy.mp4", 3), other = Item("other.mp4", 2), keptInAnotherGroup = Item("clip.mp4", 1);
+		(kept.NumberInGroup, copy.NumberInGroup, other.NumberInGroup, keptInAnotherGroup.NumberInGroup) = (1, 2, 3, 4);
+		other.MatchesOnly = [2];
+		int Count(params DuplicateItem[] staying) => MarkCommand.CountWithoutMatch([copy], staying.ToLookup(item => item.GroupId));
+
+		Assert.Equal(1, Count(kept, other));
+		Assert.Equal(1, Count(kept, other, keptInAnotherGroup));
+		Assert.Equal(0, Count(kept, keptInAnotherGroup));
+		Assert.Equal(0, Count());
+	}
+
 	[Fact]
 	public async Task WithoutATrash_TheFileStays() {
 		DuplicateItem kept = Item("kept.mp4", 2), copy = Item("copy.mp4", 1);

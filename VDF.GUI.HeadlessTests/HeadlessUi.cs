@@ -48,8 +48,14 @@ public static class HeadlessEntryPoint {
 /// main thread scheduler, and the pure view-model tests must not depend on test order.
 /// </summary>
 public static class HeadlessUi {
-	static readonly Lazy<HeadlessUnitTestSession> session = new(() =>
-		HeadlessUnitTestSession.StartNew(typeof(HeadlessEntryPoint), AvaloniaTestIsolationLevel.PerAssembly));
+	static readonly Lazy<HeadlessUnitTestSession> session = new(() => {
+		// The main window saves the settings soon after they change, also those that a test changes for a moment.
+		// Without a file of its own, the next run would start with them.
+		string settings = Path.Combine(Path.GetTempPath(), $"vdf-headless-{Guid.NewGuid():N}.json");
+		SettingsFile.SetSettingsPath(settings);
+		AppDomain.CurrentDomain.ProcessExit += (_, _) => File.Delete(settings);
+		return HeadlessUnitTestSession.StartNew(typeof(HeadlessEntryPoint), AvaloniaTestIsolationLevel.PerAssembly);
+	});
 	static bool initialized;
 
 	// A view that blocks the UI thread would otherwise hang the whole run without a word.

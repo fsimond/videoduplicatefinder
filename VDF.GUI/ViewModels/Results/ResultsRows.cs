@@ -15,6 +15,8 @@
 //
 
 using System.Globalization;
+using System.Linq;
+using VDF.GUI.Utils;
 
 namespace VDF.GUI.ViewModels {
 
@@ -78,6 +80,20 @@ namespace VDF.GUI.ViewModels {
 		public string? BestTooltip { get; internal set; }
 		/// <summary>The user marked it as "not a match" with another member of the group.</summary>
 		public bool IsMarked { get; internal set; }
+		/// <summary>"Matches 1 of 3" when it matches only some of the other members. Null when it matches them all.</summary>
+		public string? MatchesSomeText { get; internal set; }
+		internal string? MatchesSomeTooltipFormat { get; set; }
+		/// <summary>Names the members that it does not match. Put together only for the rows on the screen: there can be many.</summary>
+		public string? MatchesSomeTooltip {
+			get {
+				if (MatchesSomeTooltipFormat == null) return null;
+				const int Shown = 5;
+				var names = Group.Rows.Where(row => row != this && !row.Item.ItemInfo.Matches(Item.ItemInfo)).Take(Shown + 1)
+					.Select(row => Bidi.Isolate(Path.GetFileName(row.Item.ItemInfo.Path))).ToList();
+				if (names.Count > Shown) names[Shown] = "…";
+				return string.Format(CultureInfo.CurrentCulture, MatchesSomeTooltipFormat, string.Join(Environment.NewLine, names));
+			}
+		}
 		/// <summary>
 		/// This member's HDR format beats at least one other member of the group — only
 		/// then does the HDR chip turn green. In uniform groups (all HDR10, or all SDR)
@@ -149,7 +165,7 @@ namespace VDF.GUI.ViewModels {
 	}
 
 	/// <summary>
-	/// Localizable format fragments used by <see cref="ResultsListBuilder"/> for header text.
+	/// Localizable format fragments used by <see cref="ResultsListBuilder"/> for headers and badges.
 	/// Defaults are English; the VM substitutes translations at runtime, tests use defaults.
 	/// </summary>
 	public sealed record GroupSummaryFormats {
@@ -159,6 +175,9 @@ namespace VDF.GUI.ViewModels {
 		public string SaveUpTo { get; init; } = "save up to {0}";
 		public string OnDisk { get; init; } = "{0} on disk";
 		public string PreviouslyDeleted { get; init; } = "previously deleted content";
+		/// <summary>Badge of a file that matches only some of the others in its group.</summary>
+		public string MatchesSome { get; init; } = "Matches {0} of {1}";
+		public string MatchesSomeTooltip { get; init; } = "It does not match: {0}";
 		public static readonly GroupSummaryFormats Default = new();
 	}
 }

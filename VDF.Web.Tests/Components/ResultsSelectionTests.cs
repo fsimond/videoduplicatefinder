@@ -143,6 +143,29 @@ public sealed class ResultsSelectionTests : BunitContext {
 		Assert.Equal(["damaged1.mp4", "damaged3.mp4"], page.Selected());
 	}
 
+	/// <summary>A group can contain a file that matches only some of the others. It can be the only copy of another video.</summary>
+	[Theory]
+	[InlineData("Keep Best")]
+	[InlineData("Lowest quality")]
+	[InlineData("Smallest file")]
+	[InlineData("Oldest (keep newest)")]
+	[InlineData("Newest (keep oldest)")]
+	[InlineData("100% equal groups")]
+	public void FilesThatDoNotMatchTheKeptOne_AreNotSelected(string command) {
+		for (int i = 1; i <= 3; i++)
+			Add(holiday, $"holiday{i}.mp4", quality: i).NumberInGroup = i;
+		scan.Duplicates.Single(d => d.NumberInGroup == 1).MatchesOnly = [2]; // it is the kept one of "keep oldest"
+		var page = Open();
+		page.Card("holiday1.mp4").QuerySelector(".card-check input")!.Change(true); // by the user before
+
+		if (command == "Keep Best")
+			page.Press(command);
+		else
+			page.SelectCommand(command);
+
+		Assert.Equal(["holiday2.mp4"], page.Selected());
+	}
+
 	[Theory]
 	[InlineData("Invert selection")]
 	[InlineData("Lowest quality")]

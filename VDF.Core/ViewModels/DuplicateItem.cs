@@ -15,6 +15,7 @@
 //
 
 using System.Diagnostics;
+using System.Linq;
 using System.Text.Json.Serialization;
 using VDF.Core.Utils;
 
@@ -176,6 +177,43 @@ namespace VDF.Core.ViewModels {
 
 		public Guid GroupId { get; set; }
 		/// <summary>
+		/// The number that <see cref="MatchesOnly"/> of the other files uses for this one. 0 in groups in which all
+		/// files match each other, and in results of older versions.
+		/// </summary>
+		[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+		public int NumberInGroup { get; set; }
+		/// <summary>
+		/// The numbers of the only files of its group that this one matches. Null when it matches all of them, or all
+		/// but those that have such a list: of two files that do not match, only one needs it.
+		/// </summary>
+		[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+		public int[]? MatchesOnly { get; set; }
+
+		/// <summary>
+		/// Whether the scan found that this file matches <paramref name="other"/> itself, and not only other files of
+		/// their group. Only then can one take the place of the other. Two clips can be from different parts of a video.
+		/// </summary>
+		public bool Matches(DuplicateItem other) =>
+			!(IsPartialClip && other.IsPartialClip) &&
+			(MatchesOnly == null && other.MatchesOnly == null ||
+				MatchesOnly?.Contains(other.NumberInGroup) == true || other.MatchesOnly?.Contains(NumberInGroup) == true);
+
+		/// <summary>The files of a group that match only some of the others, or none, and how many they match.</summary>
+		public static Dictionary<DuplicateItem, int> CountMatchesOfOutliers(IReadOnlyCollection<DuplicateItem> group) {
+			if (group.Count > 1 && group.All(item => item.IsPartialClip)) // the video that they are from is gone
+				return group.ToDictionary(item => item, _ => 0);
+			var outliers = new Dictionary<DuplicateItem, int>();
+			HashSet<int>? numbers = null;
+			foreach (DuplicateItem item in group.Where(item => item.MatchesOnly != null && !item.IsPartialClip)) {
+				numbers ??= group.Select(other => other.NumberInGroup).ToHashSet();
+				int matches = item.MatchesOnly!.Count(numbers.Contains);
+				if (matches < group.Count - 1)
+					outliers[item] = matches;
+			}
+			return outliers;
+		}
+
+		/// <summary>
 		/// Encoded thumbnails (JPEG bytes; or the shared placeholder bytes when extraction failed). An empty one
 		/// stands for a moment that cannot be read, see <see cref="ThumbnailTimestamps"/> for which it is.
 		/// </summary>
@@ -284,6 +322,10 @@ namespace VDF.Core.ViewModels {
 		/// <summary>Part of this file cannot be read (chip in the results list), see <see cref="DuplicateFlags.Incomplete"/>.</summary>
 		[JsonIgnore]
 		public bool IsIncomplete => Flags.HasFlag(DuplicateFlags.Incomplete);
+
+		/// <summary>See <see cref="DuplicateFlags.PartialClip"/>.</summary>
+		[JsonIgnore]
+		public bool IsPartialClip => Flags.HasFlag(DuplicateFlags.PartialClip);
 
 		[JsonIgnore]
 		public Action? ThumbnailsUpdated;

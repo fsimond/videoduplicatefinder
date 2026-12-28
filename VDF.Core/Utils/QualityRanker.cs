@@ -50,6 +50,26 @@ namespace VDF.Core.Utils {
 		}
 
 		/// <summary>
+		/// Decides about a whole group: which files to keep, and which ones to delete because they match one of those.
+		/// A group can contain files that match only some of the others, and such a file can be the only copy there is.
+		/// So the files that do not match the first one to keep are treated like another group, and so on.
+		/// </summary>
+		/// <param name="pick">See <see cref="PickAvailable"/>.</param>
+		/// <returns>Files that are in none of the two lists are to be left alone.</returns>
+		public static (List<T> Keep, List<T> Delete) SplitGroup<T>(IList<T> items, Func<T, DuplicateItem> itemInfo, Func<IList<T>, T> pick,
+			Func<string, bool>? exists = null) where T : class {
+			List<T> keep = new(), delete = new();
+			while (items.Count > 0 && PickAvailable(items, itemInfo, pick, exists) is { } best) {
+				DuplicateItem kept = itemInfo(best);
+				var others = new List<T>();
+				foreach (T item in items)
+					(itemInfo(item).Path == kept.Path ? keep : itemInfo(item).Matches(kept) ? delete : others).Add(item);
+				items = others;
+			}
+			return (keep, delete);
+		}
+
+		/// <summary>
 		/// The members of a group that can be read completely (<see cref="DuplicateFlags.Incomplete"/>), or all of them
 		/// when none can. Only among these does quality decide which one is best.
 		/// </summary>

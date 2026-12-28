@@ -15,6 +15,7 @@
 //
 
 using System.Linq;
+using VDF.Core.ViewModels;
 
 namespace VDF.Core.Utils {
 	/// <summary>
@@ -57,16 +58,27 @@ namespace VDF.Core.Utils {
 		static StringComparer PathComparer => CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
 		/// <summary>
+		/// The files that can take the place of <paramref name="item"/>, for <see cref="Run"/>: those that stay and match
+		/// it, because a group can contain files that match only some of the others. When there are none, a link has
+		/// nothing to lead to. But a file that is to be deleted then was chosen by hand, so any file that stays will do.
+		/// </summary>
+		/// <param name="staying">The files of the group that stay. A link leads to the first one that can be used.</param>
+		internal static IEnumerable<string> KeptFor(DuplicateItem item, IEnumerable<DuplicateItem> staying, Mode mode) {
+			IEnumerable<DuplicateItem> matching = staying.Where(item.Matches);
+			return (mode is Mode.SymbolicLink or Mode.HardLink || matching.Any() ? matching : staying).Select(d => d.Path);
+		}
+
+		/// <summary>
 		/// Processes <paramref name="items"/> in order and reports each one as soon as it is done.
 		/// </summary>
 		/// <param name="keptOf">
-		/// The files of the same group that stay. None means that the user chose the whole group, which is allowed.
+		/// The files of the same group that stay (<see cref="KeptFor"/>). None means that the user chose the whole group, which is allowed.
 		/// Otherwise at least one has to be there as another copy, checked right before the deletion; a file that
 		/// is deleted in the same run does not count.
 		/// </param>
 		/// <param name="allowLastCopy">The user was asked and wants the file deleted anyway. Has no effect on links.</param>
 		/// <param name="dryRun">Only checks: <see cref="Outcome.Deleted"/> then means that the file would be deleted.</param>
-		internal static void Run<T>(IReadOnlyList<T> items, Mode mode, Func<T, string> pathOf, Func<T, IReadOnlyCollection<string>> keptOf,
+		internal static void Run<T>(IReadOnlyList<T> items, Mode mode, Func<T, string> pathOf, Func<T, IEnumerable<string>> keptOf,
 				Action<T, Result> onDone, bool allowLastCopy = false, bool dryRun = false, FileOperations? files = null) {
 			files ??= FileOperations.Real;
 			bool asLink = mode is Mode.SymbolicLink or Mode.HardLink;
@@ -84,10 +96,11 @@ namespace VDF.Core.Utils {
 							continue;
 						}
 						var kept = keptOf(chunk[i]);
-						if (asLink && kept.Count == 0) {
-							results[i] = new(Outcome.Failed, "every file of the group is selected, so there is none to link to");
+						bool isAnyKept = kept.Any();
+						if (asLink && !isAnyKept) {
+							results[i] = new(Outcome.Failed, "every file of the group is selected or does not match it, so there is none to link to");
 						}
-						else if (asLink || (kept.Count > 0 && !allowLastCopy)) {
+						else if (asLink || (isAnyKept && !allowLastCopy)) {
 							keptPaths[i] = kept.FirstOrDefault(k => !deleting.Contains(k) && files.IsOtherCopy(path, k, !dryRun));
 							if (keptPaths[i] == null)
 								results[i] = new(Outcome.LastCopy);

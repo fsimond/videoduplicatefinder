@@ -259,7 +259,7 @@ namespace VDF.Web.Services {
 
 		/// <summary>
 		/// Deletes files from disk and removes them from results and the scan database. A file stays when the trash
-		/// does not take it, and when none of the unselected files of its group is another copy.
+		/// does not take it, and when none of the unselected files of its group that match it is another copy.
 		/// </summary>
 		public Task<FileOpResult> DeleteItemsAsync(IEnumerable<DuplicateItem> items, bool permanent) =>
 			RunDiskOperationAsync(items, permanent ? DiskDeletion.Mode.Permanently : DiskDeletion.Mode.Trash,
@@ -267,7 +267,7 @@ namespace VDF.Web.Services {
 
 		/// <summary>
 		/// Replaces each selected file with a hardlink or symlink to the kept file of its
-		/// group (the highest-similarity unselected member that still exists on disk).
+		/// group (the highest-similarity unselected member that matches it and still exists on disk).
 		/// </summary>
 		public Task<FileOpResult> CreateLinksAsync(IEnumerable<DuplicateItem> items, bool hardLinks) =>
 			RunDiskOperationAsync(items, hardLinks ? DiskDeletion.Mode.HardLink : DiskDeletion.Mode.SymbolicLink,
@@ -281,14 +281,14 @@ namespace VDF.Web.Services {
 			try {
 				await Task.Run(() => {
 					var selected = list.ToHashSet();
-					var keptPaths = _engine.Duplicates
+					var staying = _engine.Duplicates
 						.Where(d => !selected.Contains(d))
-						.GroupBy(d => d.GroupId)
-						.ToDictionary(g => g.Key, g => g.OrderByDescending(d => d.Similarity).Select(d => d.Path).ToList());
+						.OrderByDescending(d => d.Similarity)
+						.ToLookup(d => d.GroupId);
 
 					int withoutTrash = 0, lastCopies = 0;
 					var sw = System.Diagnostics.Stopwatch.StartNew();
-					DiskDeletion.Run(list, mode, d => d.Path, d => keptPaths.GetValueOrDefault(d.GroupId) ?? [], (item, outcome) => {
+					DiskDeletion.Run(list, mode, d => d.Path, d => DiskDeletion.KeptFor(d, staying[d.GroupId], mode), (item, outcome) => {
 						switch (outcome.Outcome) {
 						case DiskDeletion.Outcome.Deleted:
 							result.Done++;
@@ -321,7 +321,7 @@ namespace VDF.Web.Services {
 					if (withoutTrash > 0)
 						result.Errors.Insert(0, $"{withoutTrash} file(s) cannot be moved to the trash and are still there. Use \"Delete permanently\" for them");
 					if (lastCopies > 0)
-						result.Errors.Insert(0, $"{lastCopies} file(s) are still there because no other copy was found: the unselected files of the group are missing, on a drive that is not connected, or the same file under another path" +
+						result.Errors.Insert(0, $"{lastCopies} file(s) are still there because no other copy was found: the unselected files of the group do not match, are missing, are on a drive that is not connected, or are the same file under another path" +
 							(mode is DiskDeletion.Mode.Trash or DiskDeletion.Mode.Permanently ? ". Select the whole group to delete it anyway" : string.Empty));
 					if (result.Done + result.Missing > 0)
 						ScanEngine.SaveDatabase();

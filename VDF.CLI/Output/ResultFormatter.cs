@@ -83,6 +83,7 @@ namespace VDF.CLI.Output {
 			int groupNum = 1;
 			foreach (var group in groups) {
 				sb.AppendLine($"Group {groupNum++} ({group.Items.Count} files):");
+				var outliers = DuplicateItem.CountMatchesOfOutliers(group.Items);
 				foreach (var item in group.Items) {
 					string best = item.IsBestBitRateKbs || item.IsBestFrameSize ? " [best]" : string.Empty;
 					string partial = item.PartialClipOffsetDisplay.Length > 0 ? $" [partial clip {item.PartialClipOffsetDisplay}]" : string.Empty;
@@ -90,7 +91,8 @@ namespace VDF.CLI.Output {
 					// which pairing came from the AI pass before acting on it.
 					string ai = item.Flags.HasFlag(VDF.Core.DuplicateFlags.AiMatched) ? " [AI]" : string.Empty;
 					string incomplete = item.IsIncomplete ? " [incomplete]" : string.Empty;
-					sb.AppendLine($"  {item.Similarity,6:F1}%  {item.Path}{best}{incomplete}{partial}{ai}");
+					string matches = outliers.TryGetValue(item, out int count) ? $" [matches {count} of {group.Items.Count - 1}]" : string.Empty;
+					sb.AppendLine($"  {item.Similarity,6:F1}%  {item.Path}{best}{incomplete}{matches}{partial}{ai}");
 					if (!item.IsImage) {
 						string details = $"         {item.FrameSize ?? "?"}, {item.Format ?? "?"}, {item.Fps:F2} fps, {item.BitRateKbs} kbps, {item.Duration:hh\\:mm\\:ss}";
 						if (item.AudioLanguages.Length > 0)

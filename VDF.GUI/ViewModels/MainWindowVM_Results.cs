@@ -130,6 +130,8 @@ namespace VDF.GUI.ViewModels {
 			SaveUpTo = App.Lang["Results.Summary.SaveUpTo"],
 			OnDisk = App.Lang["Results.Summary.OnDisk"],
 			PreviouslyDeleted = App.Lang["Results.Summary.PreviouslyDeleted"],
+			MatchesSome = App.Lang["DupList.MatchesSome"],
+			MatchesSomeTooltip = App.Lang["DupList.MatchesSomeTooltip"],
 		};
 
 		static RowSpeechWords BuildRowSpeechWords() => new() {

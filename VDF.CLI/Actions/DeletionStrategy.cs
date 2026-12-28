@@ -72,7 +72,8 @@ namespace VDF.CLI.Actions {
 
 	public static class DeletionStrategy {
 		/// <summary>
-		/// For each duplicate group, returns the files to DELETE (i.e., all but the keeper).
+		/// For each duplicate group, returns the files to DELETE: all that match the keeper. A group can contain files
+		/// that do not (<see cref="QualityRanker.SplitGroup"/>).
 		/// When HundredPercentOnly is used, groups where not all members are 100% similar are skipped entirely.
 		/// </summary>
 		/// <param name="exists">Whether a file is on disk; tests replace it.</param>
@@ -93,11 +94,9 @@ namespace VDF.CLI.Actions {
 						continue;
 				}
 
-				var keeper = QualityRanker.PickAvailable(items, item => item, candidates => PickKeeper(candidates, strategy), exists);
-				if (keeper == null)
-					continue;
-				keptPaths.Add(keeper.Path);
-				toDelete.AddRange(items.Where(i => i != keeper));
+				var (keep, delete) = QualityRanker.SplitGroup(items, item => item, candidates => PickKeeper(candidates, strategy), exists);
+				keptPaths.UnionWith(keep.Select(item => item.Path));
+				toDelete.AddRange(delete);
 			}
 
 			toDelete.RemoveAll(item => keptPaths.Contains(item.Path));

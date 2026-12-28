@@ -154,6 +154,38 @@ public class MatchGroupsTests {
 		Assert.Equal("0 1 2 3 | 4 5 | 6 7", Text(groups));
 	}
 
+	static string Outliers(int files, int main, params (int A, int B)[] differing) =>
+		string.Join(" | ", MatchGroups.FindOutliers(Enumerable.Range(0, files).ToArray(), main,
+			(a, b) => !differing.Contains((Math.Min(a, b), Math.Max(a, b))), _ => throw new InvalidOperationException()).OrderBy(o => o.Key).Select(o => $"{o.Key}: {string.Join(" ", o.Value)}"));
+
+	[Fact]
+	public void Outliers_AreTheFewestFilesThatDiffer() {
+		Assert.Equal("", Outliers(4, 0));
+		Assert.Equal("1: 3", Outliers(5, 0, (0, 1), (1, 2), (1, 4))); // not the three others
+		Assert.Equal("1: 3 | 4: 0 2", Outliers(5, 0, (0, 1), (1, 2), (1, 4), (3, 4)));
+		// One of two files has to be it, but not the main file.
+		Assert.Equal("2: 1", Outliers(3, 0, (0, 2)));
+		Assert.Equal("0: 1", Outliers(3, 2, (0, 2)));
+		Assert.Equal($"2: 0 {string.Join(" ", Enumerable.Range(3, MatchGroups.MaxCompared - 3))}", Outliers(MatchGroups.MaxCompared, 0, (1, 2)));
+	}
+
+	/// <summary>Too many files to compare them all with each other, for example of a camera that takes a picture every minute.</summary>
+	[Fact]
+	public void LargeGroup_KnowsTheBestMatchesOfItsOutliers() {
+		const int Files = 5000;
+		int compared = 0;
+		bool IsOutlier(int file) => file % 100 == 7;
+
+		var outliers = MatchGroups.FindOutliers(Enumerable.Range(0, Files).ToArray(), 0, (a, b) => {
+			compared++;
+			return !IsOutlier(a) && !IsOutlier(b) || Math.Abs(a - b) < 10;
+		}, file => [file + 2, file - 1, Files + file, file + 2]);
+
+		Assert.Equal(Enumerable.Range(0, Files).Where(IsOutlier), outliers.Keys.Order());
+		Assert.All(outliers, o => Assert.Equal([o.Key - 1, o.Key + 2], o.Value)); // only files of the group, each one once
+		Assert.InRange(compared, 0, 700_000);
+	}
+
 	/// <summary>What is shown of a group when the user said that A and B differ.</summary>
 	/// <param name="files">A letter for each number.</param>
 	static string Unmarked(string files, params FileMatches[] matches) =>
