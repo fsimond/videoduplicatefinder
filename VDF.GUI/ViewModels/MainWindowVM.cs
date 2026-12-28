@@ -846,21 +846,18 @@ namespace VDF.GUI.ViewModels {
 			});
 
 		// Groups that contain a tombstone (a fingerprint of content the user already deleted) mean
-		// any LIVE member is a re-download of rejected content — pre-check it for deletion so the
+		// any LIVE member that matches it is a re-download of rejected content — pre-check it for deletion so the
 		// user only has to review and confirm. Offline members (unplugged drive) are shown but
 		// never targeted, and actual deletion always still requires the delete button.
 		void AutoCheckTombstoneMatches() {
 			var (isTombstone, _) = ResultsListBuilder.CreateCachedPathStatus(File.Exists, new DriveCheck().IsConnected);
-			var tombstoneGroups = Duplicates
-				.Where(isTombstone)
-				.Select(d => d.ItemInfo.GroupId)
-				.ToHashSet();
-			if (tombstoneGroups.Count == 0)
+			var tombstones = Duplicates.Where(isTombstone).ToLookup(d => d.ItemInfo.GroupId, d => d.ItemInfo);
+			if (tombstones.Count == 0)
 				return;
 			var marked = FindMarkedInGroup();
 			int autoChecked = 0;
 			foreach (var d in Duplicates)
-				if (tombstoneGroups.Contains(d.ItemInfo.GroupId) && !marked.Contains(d) && File.Exists(d.ItemInfo.Path)) {
+				if (tombstones[d.ItemInfo.GroupId].Any(d.ItemInfo.Matches) && !marked.Contains(d) && File.Exists(d.ItemInfo.Path)) {
 					d.Checked = true;
 					autoChecked++;
 				}
@@ -2015,14 +2012,14 @@ Non-Windows setup:
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
 			if (dlgResult != MessageBoxButtons.Yes) return;
 
-			// What stays of each group. Links lead to the first one, so files that are not checked come first. Those marked
+			// What stays of each group. Links lead to the first one that matches, so files that are not checked come first. Those marked
 			// as "not a match" come after the others, because at most one of them is the same: rather the most similar one.
 			var deleting = new HashSet<DuplicateItemVM>(toDelete, ReferenceEqualityComparer<DuplicateItemVM>.Instance);
 			var marked = FindMarkedInGroup();
 			var staying = Duplicates.Where(d => !deleting.Contains(d)).OrderBy(d => d.Checked)
 				.ThenByDescending(d => marked.Contains(d) ? d.ItemInfo.Similarity : float.PositiveInfinity).ToLookup(d => d.ItemInfo.GroupId);
-			var keptPaths = toDelete.Select(d => d.ItemInfo.GroupId).Distinct().ToDictionary(id => id,
-				id => staying[id].Where(d => !d.WasDeletedBefore).Select(d => d.ItemInfo.Path).ToList());
+			var kept = toDelete.Select(d => d.ItemInfo.GroupId).Distinct().ToDictionary(id => id,
+				id => staying[id].Where(d => !d.WasDeletedBefore).Select(d => d.ItemInfo).ToList());
 
 			var actuallyDeleted = new HashSet<DuplicateItemVM>(toDelete.Count, ReferenceEqualityComparer<DuplicateItemVM>.Instance);
 			var lastCopies = new List<DuplicateItemVM>();
@@ -2074,7 +2071,7 @@ Non-Windows setup:
 							withoutTrash.Add(dub);
 							break;
 						case DiskDeletion.Outcome.LastCopy:
-							Logger.Instance.Warn($"'{path}' was left in place: none of the files to keep is another copy of it. They are missing, on a drive that is not connected, or the same file under another path.");
+							Logger.Instance.Warn($"'{path}' was left in place: none of the files to keep is another copy of it. They do not match, are missing, are on a drive that is not connected, or are the same file under another path.");
 							lastCopies.Add(dub);
 							break;
 						default:
@@ -2108,7 +2105,7 @@ Non-Windows setup:
 						}
 
 						if (mode is { } diskMode)
-							DiskDeletion.Run(items, diskMode, d => d.ItemInfo.Path, d => keptPaths[d.ItemInfo.GroupId], OnDone, allowLastCopy);
+							DiskDeletion.Run(items, diskMode, d => d.ItemInfo.Path, d => DiskDeletion.KeptFor(d.ItemInfo, kept[d.ItemInfo.GroupId], diskMode), OnDone, allowLastCopy);
 						else
 							foreach (var dub in items)
 								RemoveEntry(dub);
@@ -2282,14 +2279,14 @@ Non-Windows setup:
 		});
 
 		// Keyboard triage (Alt+K): keep the highlighted item — check everything
-		// else in its group — then advance to the next group.
+		// in its group that matches it — then advance to the next group.
 		public ReactiveCommand<Unit, Unit> KeepHighlightedAndAdvanceCommand => ReactiveCommand.Create(() => {
 			if (GetSelectedDuplicateItem() is DuplicateItemVM keeper) {
 				using var _ = BeginSelectionUndoBatch();
 				keeper.Checked = false;
 				var marked = FindMarkedInGroup();
 				foreach (var item in Duplicates)
-					if (item.ItemInfo.GroupId == keeper.ItemInfo.GroupId && !ReferenceEquals(item, keeper) && !marked.Contains(item))
+					if (item.ItemInfo.GroupId == keeper.ItemInfo.GroupId && !ReferenceEquals(item, keeper) && item.ItemInfo.Matches(keeper.ItemInfo) && !marked.Contains(item))
 						item.Checked = true;
 			}
 			NavigateGroup(forward: true);

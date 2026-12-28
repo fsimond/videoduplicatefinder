@@ -151,9 +151,14 @@ namespace VDF.GUI.ViewModels {
 					HasGrayscaleMatches = hasGrayscale,
 					HasPHashMatches = hasPHash,
 				};
+				var outliers = VDF.Core.ViewModels.DuplicateItem.CountMatchesOfOutliers(members.ConvertAll(m => m.ItemInfo));
 				foreach (var row in rows) {
 					row.Group = header;
 					row.IsMarked = request.Marked?.Contains(row.Item) == true;
+					if (outliers.TryGetValue(row.Item.ItemInfo, out int matches)) {
+						row.MatchesSomeText = string.Format(request.Formats.MatchesSome, matches, members.Count - 1);
+						row.MatchesSomeTooltipFormat = request.Formats.MatchesSomeTooltip;
+					}
 				}
 
 				if (request.PickBest != null && members.Count >= 2) {
@@ -199,7 +204,7 @@ namespace VDF.GUI.ViewModels {
 				flat.Add(header);
 				foreach (var row in header.Rows) {
 					row.AccessibleName = ResultsAccessibleText.DescribeItem(row.Item.ItemInfo, row.IsBest,
-						isTombstone(row.Item), isOffline(row.Item), request.SpeechWords, System.Globalization.CultureInfo.CurrentCulture, row.IsMarked);
+						isTombstone(row.Item), isOffline(row.Item), request.SpeechWords, System.Globalization.CultureInfo.CurrentCulture, row.IsMarked, row.MatchesSomeText);
 					hasPartialClips |= row.Item.ItemInfo.Flags.HasFlag(Core.DuplicateFlags.PartialClip);
 					if (!header.IsCollapsed) {
 						flat.Add(row);

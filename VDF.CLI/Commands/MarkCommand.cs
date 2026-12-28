@@ -92,6 +92,11 @@ namespace VDF.CLI.Commands {
 			return cmd;
 		}
 
+		/// <summary>The files that stay next to the one to keep of their group, because it cannot take their place.</summary>
+		internal static int CountWithoutMatch(IEnumerable<DuplicateItem> marked, ILookup<Guid, DuplicateItem> staying) =>
+			marked.Select(item => item.GroupId).Distinct().Sum(id =>
+				Math.Max(0, QualityRanker.SplitGroup(staying[id].ToList(), item => item, files => files[0], _ => true).Keep.Count - 1));
+
 		/// <summary>Returns the number of files that were to be deleted but are still there (0 in dry-run).</summary>
 		/// <param name="duplicates">The complete groups, to check that one of the other files is still there.</param>
 		internal static async Task<int> ExecuteDeletion(IEnumerable<DuplicateItem> duplicates, IReadOnlyList<DuplicateItem> marked,
@@ -101,6 +106,12 @@ namespace VDF.CLI.Commands {
 				return 0;
 			}
 
+			var isMarked = new HashSet<DuplicateItem>(marked);
+			var staying = duplicates.Where(item => !isMarked.Contains(item)).ToLookup(item => item.GroupId);
+			int withoutMatch = CountWithoutMatch(marked, staying);
+			if (withoutMatch > 0)
+				Console.Error.WriteLine($"{withoutMatch} more file(s) of these groups stay, because they do not match the file that is kept.");
+
 			if (!dryRun) {
 				Console.Error.WriteLine();
 				Console.Error.WriteLine("WARNING: Automatic deletion is not recommended.");
@@ -109,12 +120,10 @@ namespace VDF.CLI.Commands {
 				await Task.Delay(TimeSpan.FromSeconds(countdown));
 			}
 
-			var isMarked = new HashSet<DuplicateItem>(marked);
-			var keptPaths = duplicates.Where(item => !isMarked.Contains(item)).ToLookup(item => item.GroupId, item => item.Path);
-
+			var mode = permanent ? DiskDeletion.Mode.Permanently : DiskDeletion.Mode.Trash;
 			int deleted = 0, missing = 0, withoutTrash = 0, notDeleted = 0;
-			DiskDeletion.Run(marked, permanent ? DiskDeletion.Mode.Permanently : DiskDeletion.Mode.Trash,
-				item => item.Path, item => keptPaths[item.GroupId].ToList(), (item, result) => {
+			DiskDeletion.Run(marked, mode,
+				item => item.Path, item => DiskDeletion.KeptFor(item, staying[item.GroupId], mode), (item, result) => {
 					switch (result.Outcome) {
 					case DiskDeletion.Outcome.Deleted:
 						deleted++;

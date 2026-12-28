@@ -126,6 +126,32 @@ public class DeletionStrategyTests {
 			Assert.Equal([damaged], DeletionStrategy.SelectForDeletion(items, strategy));
 	}
 
+	/// <summary>A group can contain a file that matches only some of the others. It can be the only copy of another video.</summary>
+	[Theory]
+	[InlineData(Strategy.LowestQuality)]
+	[InlineData(Strategy.SmallestFile)]
+	[InlineData(Strategy.ShortestDuration)]
+	[InlineData(Strategy.WorstResolution)]
+	[InlineData(Strategy.HundredPercentOnly)]
+	public void SelectForDeletion_FileThatDoesNotMatchTheKeptOne_Stays(Strategy strategy) {
+		var best = MakeItem(Group1, size: 9000, durationSeconds: 90, frameSizeInt: 3840, bitRateKbs: 9000);
+		var copy = MakeItem(Group1, size: 2000);
+		var other = MakeItem(Group1, size: 1000);
+		(best.NumberInGroup, copy.NumberInGroup, other.NumberInGroup) = (1, 2, 3);
+		other.MatchesOnly = [2];
+
+		foreach (var items in new[] { new[] { best, copy, other }, [other, copy, best], [copy, other, best] })
+			Assert.Equal([copy], DeletionStrategy.SelectForDeletion(items, strategy));
+
+		// It also stays as a clip of a film in another group.
+		var film = MakeItem(Group2, size: 9000, durationSeconds: 90);
+		var clipOfFilm = MakeItem(Group2, size: 1000);
+		clipOfFilm.Path = other.Path;
+		clipOfFilm.Flags = DuplicateFlags.PartialClip;
+		foreach (var items in new[] { new[] { best, copy, other, film, clipOfFilm }, [film, clipOfFilm, best, copy, other] })
+			Assert.Equal([copy], DeletionStrategy.SelectForDeletion(items, strategy));
+	}
+
 	// The copy of a clip is in a group with the other copy, and in one with the film the clip is from.
 	[Fact]
 	public void SelectForDeletion_FileKeptInOneGroup_IsNotDeletedInAnother() {

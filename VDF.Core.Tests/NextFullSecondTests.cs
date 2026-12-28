@@ -187,6 +187,23 @@ public sealed partial class NextFullSecondTests : IDisposable {
 		Assert.Equal(["a b c d"], Groups(engine));
 	}
 
+	/// <summary>The files of a large group are not all compared again, so the matches that were found before have to do.</summary>
+	[Fact]
+	public void OutlierOfALargeGroup_KnowsTheseMatches() {
+		for (int i = 0; i < MatchGroups.MaxCompared; i++)
+			AddVideo($"twelve{i}.mp4", 12.02, Picture(2));
+		AddVideo("a.mp4", 11.02, Picture(2));
+		AddVideo("b.mp4", 11.30, Picture(2));
+		AddVideo("shorter.mp4", 10.98, Picture(1), atNextSecond: Picture(2));
+		var engine = NewEngine();
+
+		engine.ScanForDuplicates();
+
+		Assert.Equal(MatchGroups.MaxCompared + 3, engine.Duplicates.Count);
+		var shorter = engine.Duplicates.Single(d => d.Path.EndsWith("shorter.mp4"));
+		Assert.Equal(["a.mp4", "b.mp4"], engine.Duplicates.Where(shorter.Matches).Select(d => Path.GetFileName(d.Path)).Order());
+	}
+
 	/// <summary>One of the two copies in the lower group ends just before 11 s: half of the pairs match.</summary>
 	[Theory]
 	[InlineData(1)]

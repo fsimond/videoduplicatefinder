@@ -193,17 +193,17 @@ namespace VDF.GUI.ViewModels {
 
 		/// <summary>
 		/// Checks every file except the one to keep, which is a file that is on disk. Leaves the files alone when
-		/// none of those on disk can take the place of the others.
+		/// none of those on disk can take the place of the others. The files that do not match the one to keep are
+		/// treated like another group (<see cref="VDF.Core.Utils.QualityRanker.SplitGroup"/>).
 		/// </summary>
 		/// <param name="marked">Files that are not checked (<see cref="FindMarkedInGroup"/>), but can be the one to keep.</param>
 		internal static void CheckAllButKeeper(IList<DuplicateItemVM> items, Func<IList<DuplicateItemVM>, DuplicateItemVM> pick, IReadOnlySet<DuplicateItemVM> marked) {
-			var keep = VDF.Core.Utils.QualityRanker.PickAvailable(items, d => d.ItemInfo, pick);
-			if (keep == null) return;
-			foreach (var item in items) {
-				bool isKept = item.ItemInfo.Path == keep.ItemInfo.Path;
-				if (isKept || !marked.Contains(item))
-					item.Checked = !isKept;
-			}
+			var (keep, delete) = VDF.Core.Utils.QualityRanker.SplitGroup(items, d => d.ItemInfo, pick);
+			foreach (var item in keep)
+				item.Checked = false;
+			foreach (var item in delete)
+				if (!marked.Contains(item))
+					item.Checked = true;
 		}
 
 		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.Create(() => {
@@ -444,7 +444,9 @@ namespace VDF.GUI.ViewModels {
 		/// is kept unchecked. Without one, identity modes keep the reference item of the
 		/// cluster, and "Any" keeps the first matched item when the whole visible group
 		/// matched - when the criteria matched only a subset, all matched items are
-		/// checked and the unmatched members are the survivors. (The reference item used
+		/// checked and the unmatched members are the survivors. Files that are no copy of
+		/// a keeper or survivor get a keeper of their own, and a clip or damaged file is
+		/// not kept in place of the whole video. (The reference item used
 		/// to be inserted twice and re-checked by the i&gt;=1 loop, so the intended
 		/// keeper was checked along with everything else.)
 		/// </summary>
@@ -461,11 +463,7 @@ namespace VDF.GUI.ViewModels {
 			string[] pathContains = data.PathContains.Select(EscapeWildcardBackslashes).ToArray();
 			string[] pathNotContains = data.PathNotContains.Select(EscapeWildcardBackslashes).ToArray();
 
-			Dictionary<Guid, int> visibleGroupSize = new();
-			foreach (var item in visibleItems) {
-				visibleGroupSize.TryGetValue(item.ItemInfo.GroupId, out int size);
-				visibleGroupSize[item.ItemInfo.GroupId] = size + 1;
-			}
+			ILookup<Guid, DuplicateItemVM> visibleGroups = visibleItems.ToLookup(item => item.ItemInfo.GroupId);
 
 			Dictionary<Guid, List<DuplicateItemVM>> matchedByGroup = new();
 			List<Guid> groupOrder = new();
@@ -503,21 +501,25 @@ namespace VDF.GUI.ViewModels {
 					cluster = cluster.OrderByDescending(s => s.ShownDate).ToList();
 					break;
 				default:
-					if (data.IdenticalSelection == 0 && cluster.Count < visibleGroupSize[groupId]) {
+					if (data.IdenticalSelection == 0 && cluster.Count < visibleGroups[groupId].Count()) {
 						// Partial match: the unmatched members are the keepers. A group
 						// whose only matching member was the filter target used to
 						// select nothing here, which was the 2024 single-match report.
 						// Only for "Any" - with an identity criterion the cluster is
 						// narrowed by design and one of it must survive.
-						plan.ToCheck.AddRange(cluster);
-						continue;
+						// A clip or a damaged file cannot take the place of the whole video.
+						var survivors = visibleGroups[groupId].Except(cluster).Where(s => !s.ItemInfo.IsPartialClip).ToList();
+						var copies = cluster.ToLookup(m => survivors.Exists(s => s.ItemInfo.Matches(m.ItemInfo) && (!s.ItemInfo.IsIncomplete || m.ItemInfo.IsIncomplete)));
+						plan.ToCheck.AddRange(copies[true]);
+						cluster = copies[false].ToList();
 					}
 					break;
 				}
 
-				plan.Keepers.Add(cluster[0]);
-				for (int i = 1; i < cluster.Count; i++)
-					plan.ToCheck.Add(cluster[i]);
+				// Nothing here looks for the files on disk: there can be very many. Deleting them does.
+				var (keep, delete) = VDF.Core.Utils.QualityRanker.SplitGroup(cluster, m => m.ItemInfo, candidates => candidates[0], _ => true);
+				plan.Keepers.AddRange(keep);
+				plan.ToCheck.AddRange(delete);
 			}
 			return plan;
 		}

@@ -966,6 +966,15 @@
                                FontSize="10" FontWeight="Bold"
                                Opacity="{DynamicResource VdfTextMutedOpacity}" />
                   </Border>
+                  <Border IsVisible="{Binding MatchesSomeText, Converter={x:Static ObjectConverters.IsNotNull}}"
+                          Background="{DynamicResource VdfMutedSoftBrush}"
+                          BorderBrush="{DynamicResource VdfMutedBorderBrush}" BorderThickness="1"
+                          CornerRadius="3" Padding="5,0" VerticalAlignment="Center"
+                          ToolTip.Tip="{Binding MatchesSomeTooltip}">
+                    <TextBlock Text="{Binding MatchesSomeText}"
+                               FontSize="10" FontWeight="Bold"
+                               Opacity="{DynamicResource VdfTextMutedOpacity}" />
+                  </Border>
                   <Border IsVisible="{Binding Item.IsTombstone}"
                           Background="{DynamicResource VdfTombBrush}"
                           CornerRadius="3" Padding="5,0" VerticalAlignment="Center"

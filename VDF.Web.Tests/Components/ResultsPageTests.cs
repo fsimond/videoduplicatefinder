@@ -130,6 +130,24 @@ public sealed class ResultsPageTests : BunitContext {
 		Assert.Contains("cut.mp4", card.TextContent);
 	}
 
+	[Fact]
+	public void FilesThatMatchOnlySome_ShowABadge_ThatNamesTheOthers() {
+		Guid group = Guid.NewGuid();
+		DuplicateItem[] files = [Seed("a.mp4", group), Seed("b.mp4", group), Seed("c.mp4", group)];
+		Assert.Empty(RenderPage().FindAll(".badge-outlier"));
+		for (int i = 0; i < files.Length; i++)
+			files[i].NumberInGroup = i + 1;
+		files[2].MatchesOnly = [2];
+
+		var page = RenderPage();
+
+		var card = Assert.Single(page.FindAll(".dup-card"), c => c.QuerySelector(".badge-outlier") != null);
+		Assert.Contains("c.mp4", card.TextContent);
+		var badge = card.QuerySelector(".badge-outlier")!;
+		Assert.Equal("matches 1 of 2", badge.TextContent);
+		Assert.EndsWith("It does not match: a.mp4", badge.GetAttribute("title"));
+	}
+
 	// #899: a card lists the audio and subtitle languages, and only when there are any.
 	[Fact]
 	public void VideoCards_ShowTrackLanguages_WhenTheFileHasThem() {

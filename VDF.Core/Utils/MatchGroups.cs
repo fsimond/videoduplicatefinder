@@ -107,8 +107,8 @@ namespace VDF.Core.Utils {
 		public List<int[]> ToList() => groupOf.OfType<Group>().Where(g => g.Files.Count > 1).Distinct().Select(g => g.Files.Order().ToArray()).ToList();
 
 		/// <summary>Of a large group, some files are enough to tell what the others are like.</summary>
-		public static IReadOnlyList<int> Sample(IReadOnlyList<int> group) => group.Count <= SampleSize ? group :
-			Enumerable.Range(0, SampleSize).Select(i => group[(int)((long)i * group.Count / SampleSize)]).ToList();
+		public static IReadOnlyList<int> Sample(IReadOnlyList<int> group, int size = SampleSize) => group.Count <= size ? group :
+			Enumerable.Range(0, size).Select(i => group[(int)((long)i * group.Count / size)]).ToList();
 
 		/// <param name="matches">The best one first.</param>
 		/// <param name="requiredShare">How many of the pairs between two groups must be alike to join them.</param>
@@ -174,6 +174,49 @@ namespace VDF.Core.Utils {
 				joined++;
 			}
 			return (joined, leftOvers.Count - joined);
+		}
+
+		/// <summary>In larger groups, <see cref="FindOutliers"/> does not compare all files with each other.</summary>
+		internal const int MaxCompared = 1000;
+
+		/// <summary>
+		/// The files of a group that match only some of the others, and which ones they match. As few as possible: of
+		/// two files that differ, only the one that differs from more files is an outlier. So the others all match.
+		/// </summary>
+		/// <param name="main">Rather not an outlier.</param>
+		/// <param name="match">Whether two files match.</param>
+		/// <param name="bestMatches">Some of the matches of a file. They have to do in a larger group.</param>
+		public static Dictionary<int, int[]> FindOutliers(IReadOnlyList<int> group, int main, Func<int, int, bool> match, Func<int, IEnumerable<int>> bestMatches) {
+			IReadOnlyList<int> compared = Sample(group, MaxCompared);
+			var differing = new Dictionary<int, HashSet<int>>();
+			void AddDiffering(int file, int other) {
+				if (!differing.TryGetValue(file, out HashSet<int>? others))
+					differing[file] = others = new();
+				others.Add(other);
+			}
+			for (int i = 1; i < compared.Count; i++)
+				for (int j = 0; j < i; j++)
+					if (!match(compared[i], compared[j])) {
+						AddDiffering(compared[i], compared[j]);
+						AddDiffering(compared[j], compared[i]);
+					}
+
+			var outliers = new HashSet<int>();
+			Dictionary<int, int> remaining = differing.ToDictionary(d => d.Key, d => d.Value.Count);
+			while (remaining.Count > 0 && remaining.MaxBy(r => (r.Value, r.Key != main, r.Key)) is { Value: > 0, Key: var worst }) {
+				outliers.Add(worst);
+				remaining.Remove(worst);
+				foreach (int other in differing[worst])
+					if (remaining.ContainsKey(other))
+						remaining[other]--;
+			}
+			if (compared.Count == group.Count)
+				return outliers.ToDictionary(file => file, file => group.Where(other => other != file && !differing[file].Contains(other)).ToArray());
+
+			IReadOnlyList<int> alike = Sample(compared.Where(file => !outliers.Contains(file)).ToList());
+			outliers.UnionWith(group.Except(compared).Where(file => alike.Any(other => !match(file, other))));
+			var members = group.ToHashSet();
+			return outliers.ToDictionary(file => file, file => bestMatches(file).Where(members.Contains).Distinct().Order().ToArray());
 		}
 
 		/// <summary>
