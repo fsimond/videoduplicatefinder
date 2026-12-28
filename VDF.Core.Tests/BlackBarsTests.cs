@@ -31,7 +31,7 @@ public sealed class BlackBarsTests : IDisposable {
 	const int Side = GrayBytesUtils.Side;
 
 	/// <summary>Where the picture lies, in pixels of the frame.</summary>
-	static readonly Dictionary<string, PictureArea> Areas = new() {
+	internal static readonly Dictionary<string, PictureArea> Areas = new() {
 		["none"] = PictureArea.Whole,
 		["1.85:1"] = new(0.62f, 31.38f, 0, Side),
 		["2.39:1"] = new(4.1f, 27.9f, 0, Side),
@@ -44,14 +44,14 @@ public sealed class BlackBarsTests : IDisposable {
 		["uneven"] = new(0, Side, 3, 26.5f),
 	};
 
-	delegate float Picture(float x, float y);
+	internal delegate float Picture(float x, float y);
 
 	long nextSize = 1000;
 
 	public void Dispose() => DatabaseUtils.Database.Clear();
 
 	/// <summary>A made-up picture of soft shapes, another one for every seed. Places in it go from 0 to 1.</summary>
-	static Picture Shapes(int seed, float brightness = 128, float contrast = 60) {
+	internal static Picture Shapes(int seed, float brightness = 128, float contrast = 60) {
 		var random = new Random(seed);
 		float Next(float limit) => (random.NextSingle() * 2 - 1) * limit;
 		var waves = Enumerable.Range(0, 10).Select(_ => (X: Next(2.5f), Y: Next(2.5f), Phase: Next(MathF.PI))).ToArray();
@@ -59,7 +59,7 @@ public sealed class BlackBarsTests : IDisposable {
 	}
 
 	/// <summary>The frame of a video that shows a picture there: every pixel is the mean of what it covers.</summary>
-	static byte[] Frame(Picture picture, PictureArea area) {
+	internal static byte[] Frame(Picture picture, PictureArea area) {
 		const int Points = 4;
 		var frame = new byte[Side * Side];
 		for (int i = 0; i < frame.Length; i++) {
@@ -75,7 +75,7 @@ public sealed class BlackBarsTests : IDisposable {
 		return frame;
 	}
 
-	static byte[] Frame(int seed, string bars) => Frame(Shapes(seed), Areas[bars]);
+	internal static byte[] Frame(int seed, string bars) => Frame(Shapes(seed), Areas[bars]);
 
 	/// <summary>A dim picture. Between large bars, it leaves more than 80% of the frame black.</summary>
 	static byte[] NightFrame(int seed, string bars) => Frame(Shapes(seed, brightness: 40, contrast: 25), Areas[bars]);

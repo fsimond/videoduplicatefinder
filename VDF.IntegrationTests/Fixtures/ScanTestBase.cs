@@ -15,9 +15,12 @@
 //
 
 
+using System.Diagnostics;
 using VDF.Core;
 using VDF.Core.FFTools;
+using VDF.Core.FFTools.DecodeWorker;
 using VDF.Core.Utils;
+using VDF.IntegrationTests.FFTools;
 
 namespace VDF.IntegrationTests.Fixtures;
 
@@ -26,6 +29,12 @@ namespace VDF.IntegrationTests.Fixtures;
 /// process unless a test chooses otherwise. Whatever a scan leaves in statics is put back.
 /// </summary>
 public abstract class ScanTestBase : IDisposable {
+	/// <summary>Who reads the frames: the FFmpeg process, its libraries in this process, or those in a worker process.</summary>
+	public enum Decoding { Process, Native, Worker }
+
+	/// <summary>For the scans of this test (<see cref="Use"/>).</summary>
+	protected Decoding UsedDecoding { get; private set; }
+
 	protected FfmpegFixture Fixture { get; }
 	protected string Videos { get; }
 	protected string DatabaseFolder { get; }
@@ -48,6 +57,28 @@ public abstract class ScanTestBase : IDisposable {
 		DatabaseUtils.CustomDatabaseFolder = null;
 		DatabaseUtils.InvalidateDatabaseFolder();
 		try { Directory.Delete(_dir, true); } catch { /* best effort */ }
+	}
+
+	/// <summary>Skips the test where frames cannot be read that way.</summary>
+	protected void Use(Decoding decoding) {
+		Skip.If(!Fixture.FfmpegCliAvailable, Fixture.FfmpegNotFoundReason);
+		Skip.If(decoding != Decoding.Process && !Fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		if (decoding == Decoding.Worker) {
+			string? cli = DecodeWorkerTests.FindCli();
+			Skip.If(cli == null, "vdf-cli build not found next to the test project");
+			DecodeWorkerPool.ConfigureLauncher(cli);
+		}
+		UsedDecoding = decoding;
+	}
+
+	protected static void Ffmpeg(params string[] arguments) {
+		var psi = new ProcessStartInfo(FfmpegEngine.FFmpegPath) { RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+		foreach (string arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-y" }.Concat(arguments))
+			psi.ArgumentList.Add(arg);
+		using var process = Process.Start(psi)!;
+		string error = process.StandardError.ReadToEnd();
+		process.WaitForExit();
+		Assert.True(process.ExitCode == 0, error);
 	}
 
 	void Listen(LogEntry entry) { lock (_messages) _messages.Add(entry.Message); }
@@ -79,7 +110,7 @@ public abstract class ScanTestBase : IDisposable {
 	protected void Configure(Settings settings) {
 		settings.CustomDatabaseFolder = DatabaseFolder;
 		settings.IncludeList.Add(Videos);
-		settings.UseNativeFfmpegBinding = false;
+		(settings.UseNativeFfmpegBinding, settings.IsolateNativeDecoding) = (UsedDecoding != Decoding.Process, UsedDecoding == Decoding.Worker);
 		settings.HardwareAccelerationMode = FFHardwareAccelerationMode.none;
 		settings.MaxDegreeOfParallelism = 4;
 	}

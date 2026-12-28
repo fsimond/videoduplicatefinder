@@ -586,9 +586,10 @@ namespace VDF.Core {
 				return false;
 			}
 			double offsetSec = match.OffsetSec;
+			string mirrored = string.Empty;
 
 			if (Settings.PartialClipRequireVisualMatch) {
-				bool pass = VerifyPartialClipVisually(source, clip, offsetSec, out float visualSim);
+				ClipCheck check = VerifyPartialClipVisually(source, clip, offsetSec, Settings.CompareHorizontallyFlipped);
 				double sourceDuration = (source.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 				double clipDuration = (clip.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 				if (sourceDuration > 0 && clipDuration > 0 &&
@@ -600,16 +601,23 @@ namespace VDF.Core {
 					failures.Add($"The audio matched at offset {formatSeconds(offsetSec)}, where there is no video to confirm it visually.");
 					return false;
 				}
-				sb.AppendLine($"Visual confirmation at the matched offset: {formatSimilarity(visualSim)} — required: at least {(Settings.PartialClipVisualThreshold * 100).ToString("0.#", inv)}%");
-				if (!pass) {
+				if (check.Flipped)
+					mirrored = ", mirrored";
+				sb.AppendLine($"Visual confirmation at the matched offset{mirrored}{(check.WithoutBars ? ", without the black bars" : "")}: {formatSimilarity(check.Similarity)} — required: at least {(Settings.PartialClipVisualThreshold * 100).ToString("0.#", inv)}%");
+				if (!check.Pass) {
 					sb.AppendLine("FAIL — the audio matches but the frames at the matched offset are not similar enough (visual confirmation).");
-					failures.Add($"Partial clip audio matched, but the visual confirmation similarity is {formatSimilarity(visualSim)} (required: {(Settings.PartialClipVisualThreshold * 100).ToString("0.#", inv)}%).");
+					failures.Add($"Partial clip audio matched, but the visual confirmation similarity is {formatSimilarity(check.Similarity)} (required: {(Settings.PartialClipVisualThreshold * 100).ToString("0.#", inv)}%).");
+					if (!Settings.CompareHorizontallyFlipped && VerifyPartialClipVisually(source, clip, offsetSec, compareFlipped: true).Pass) {
+						sb.AppendLine("The shorter video is mirrored. That is only recognized when 'Compare horizontally flipped' is on.");
+						hints.Add("Turn on 'Compare horizontally flipped'.");
+						return false;
+					}
 					hints.Add("Lower the partial clip visual similarity threshold, or disable 'require visual confirmation'.");
 					return false;
 				}
 			}
 
-			sb.AppendLine($"PASS — the shorter video would be detected as a partial clip of the longer one (offset {formatSeconds(offsetSec)}).");
+			sb.AppendLine($"PASS — the shorter video would be detected as a partial clip of the longer one (offset {formatSeconds(offsetSec)}{mirrored}).");
 			sb.AppendLine();
 			return true;
 		}

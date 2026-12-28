@@ -272,7 +272,7 @@ namespace VDF.Core {
 				return;
 
 			var assignments = AssignPartialClipGroups(matches);
-			EmitPartialClipAssignments(videos, assignments, existingGroups, DuplicateFlags.PartialClip | DuplicateFlags.AiMatched,
+			EmitPartialClipAssignments(videos, assignments, existingGroups, (_, _) => DuplicateFlags.PartialClip | DuplicateFlags.AiMatched,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
 					$"[AI-Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (hit threshold {Settings.AiPartialHitPercent:F0}%)"));
 			Logger.Instance.Info($"AI partial detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
