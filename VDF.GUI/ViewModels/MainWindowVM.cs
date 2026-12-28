@@ -634,10 +634,14 @@ namespace VDF.GUI.ViewModels {
 		public async void NotifyStartupSettingsError() {
 			if (SettingsFile.StartupLoadError is not { } error) return;
 			Logger.Instance.Error(error);
-			// Startup fires before the window is shown; a dialog with a non-visible owner throws.
+			await WaitForMainWindow();
+			await MessageBoxService.Show(string.Format(App.Lang["Message.SettingsLoadFailed"], error));
+		}
+
+		/// <summary>Startup fires before the window is shown; a dialog with a non-visible owner throws.</summary>
+		static async Task WaitForMainWindow() {
 			while (ApplicationHelpers.MainWindow?.IsVisible != true)
 				await Task.Delay(200);
-			await MessageBoxService.Show(string.Format(App.Lang["Message.SettingsLoadFailed"], error));
 		}
 
 		public async void LoadDatabase() {
@@ -648,11 +652,20 @@ namespace VDF.GUI.ViewModels {
 			bool success = await ScanEngine.LoadDatabase(SettingsFile.Instance.CustomDatabaseFolder);
 			IsBusy = false;
 			if (!success) {
-				await MessageBoxService.Show(App.Lang["Message.LoadDatabaseFailed"]);
+				await ShowDatabaseProblem(success);
 				Environment.Exit(-1);
 			}
 			// The Setup screen's DB-known counts were computed against an empty database.
 			RebuildSetupFolders();
+			await ShowDatabaseProblem(success);
+		}
+
+		/// <summary>Tells why the database could not be loaded, or that it was damaged. Shows nothing when all is well.</summary>
+		static async Task ShowDatabaseProblem(bool loaded) {
+			if (DatabaseUtils.LoadProblem is not { } problem) return;
+			await WaitForMainWindow();
+			await MessageBoxService.Show(App.Lang[loaded ? "Message.DatabaseRepaired" : "Message.LoadDatabaseFailed"] +
+				Environment.NewLine + Environment.NewLine + problem);
 		}
 
 		/// <summary>
@@ -668,10 +681,9 @@ namespace VDF.GUI.ViewModels {
 			if (DatabaseUtils.IsLoaded(folder))
 				return true;
 			IsReadyToCompare = false; // a compare without a scan needs the entries that the scan checked
-			if (await ScanEngine.LoadDatabase(folder))
-				return true;
-			await MessageBoxService.Show(App.Lang["Message.LoadDatabaseFailed"]);
-			return false;
+			bool loaded = await ScanEngine.LoadDatabase(folder);
+			await ShowDatabaseProblem(loaded);
+			return loaded;
 		}
 
 		void CheckScheduledScan() {
@@ -746,13 +758,15 @@ namespace VDF.GUI.ViewModels {
 			});
 
 		void Scanner_ScanAborted(object? sender, EventArgs e) =>
-			Dispatcher.UIThread.InvokeAsync(() => {
+			Dispatcher.UIThread.InvokeAsync(async () => {
 				IsScanning = false;
 				IsBusy = false;
 				IsReadyToCompare = false;
 				IsGathered = false;
 				scheduledScanInProgress = false;
 				ScanDrives.Clear();
+				if (Scanner.AbortReason is { } error)
+					await MessageBoxService.Show(error);
 			});
 
 		void Scanner_ScanDone(object? sender, EventArgs e) =>

@@ -255,6 +255,99 @@ public class DatabaseCommandTests {
 		}
 	}
 
+	/// <summary>Runs a command and returns what it printed for the user, with its exit code in front.</summary>
+	static async Task<string> RunAndRead(string commandLine) {
+		var standardError = Console.Error;
+		var printed = new StringWriter();
+		Console.SetError(TextWriter.Synchronized(printed));
+		try {
+			return $"{await InvokeAsync(commandLine)}: {printed}";
+		}
+		finally {
+			Console.SetError(standardError);
+		}
+	}
+
+	// Another program had the file open: the command failed with a note about a damaged database, and a
+	// scan went on without it and replaced it.
+	[Theory]
+	[InlineData("db clean")]
+	[InlineData("db clear --yes")]
+	[InlineData("compare")]
+	public async Task ALockedDatabase_IsAnErrorThatNamesTheReason_AndChangesNothing(string command) {
+		string dir = NewTempDir(), file = Path.Combine(dir, "ScannedFiles.db");
+		var timeout = DatabaseUtils.LockedFileTimeout;
+		try {
+			SeedDatabase(dir, "to-keep.mp4");
+			byte[] before = File.ReadAllBytes(file);
+			ForgetEntries();
+			DatabaseUtils.LockedFileTimeout = TimeSpan.Zero;
+			using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None)) {
+				string output = await RunAndRead($"{command} --db \"{dir}\"");
+
+				Assert.StartsWith("1: ", output);
+				Assert.Contains("could not be read, and nothing was changed", output);
+				Assert.Contains(file, output);
+			}
+			Assert.Equal([file], Directory.GetFiles(dir));
+			Assert.Equal(before, File.ReadAllBytes(file));
+		}
+		finally {
+			DatabaseUtils.LockedFileTimeout = timeout;
+			ResetDatabaseState();
+			TryDelete(dir);
+		}
+	}
+
+	[Theory]
+	[InlineData("db export -o unused.json", "Warning: The database was damaged. 1 entries were recovered")]
+	[InlineData("compare", "[scan] The database was damaged. 1 entries were recovered")]
+	public async Task ADamagedDatabase_IsRepaired_AndTheUserIsTold(string command, string message) {
+		string dir = NewTempDir(), file = Path.Combine(dir, "ScannedFiles.db");
+		try {
+			SeedDatabase(dir, "first.mp4", "second.mp4");
+			byte[] content = File.ReadAllBytes(file);
+			content[^10] ^= 1; // in the last entry
+			File.WriteAllBytes(file, content);
+			ForgetEntries();
+
+			string output = await RunAndRead($"{command.Replace("unused.json", $"\"{Path.Combine(dir, "unused.json")}\"")} --db \"{dir}\"");
+
+			Assert.StartsWith("0: ", output);
+			Assert.Equal(2, output.Split(message).Length); // once
+			Assert.EndsWith("first.mp4", Assert.Single(DatabaseUtils.Database).Path);
+			Assert.Equal(content, File.ReadAllBytes(Path.Combine(dir, "ScannedFiles._DAMAGED.db")));
+		}
+		finally {
+			ResetDatabaseState();
+			TryDelete(dir);
+		}
+	}
+
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)] // deleted by hand before
+	public async Task DbClear_AlsoDeletesTheBackup(bool databaseExists) {
+		string dir = NewTempDir(), file = Path.Combine(dir, "ScannedFiles.db"), backup = Path.Combine(dir, "ScannedFiles_backup.db");
+		try {
+			SeedDatabase(dir, "private.mp4");
+			DatabaseUtils.SaveDatabase();
+			Assert.True(File.Exists(backup));
+			if (!databaseExists)
+				File.Delete(file);
+			ForgetEntries();
+
+			Assert.Equal(0, await InvokeAsync($"db clear --yes --db \"{dir}\""));
+
+			Assert.Equal(databaseExists, File.Exists(file));
+			Assert.False(File.Exists(backup));
+		}
+		finally {
+			ResetDatabaseState();
+			TryDelete(dir);
+		}
+	}
+
 	[Fact]
 	public async Task DbClean_KeepsFilesOfDrivesThatAreNotConnected() {
 		string dir = NewTempDir();
@@ -292,6 +385,15 @@ public class DatabaseCommandTests {
 		foreach (var p in paths)
 			DatabaseUtils.Database.Add(new FileEntry { Path = p, FileSize = 1234 });
 		DatabaseUtils.SaveDatabase();
+	}
+
+	/// <summary>Like a new start of the program, whose memory has the entries of no library or of another one.</summary>
+	static void ForgetEntries() {
+		string other = NewTempDir();
+		DatabaseUtils.CustomDatabaseFolder = other;
+		DatabaseUtils.InvalidateDatabaseFolder();
+		Assert.True(DatabaseUtils.LoadDatabase());
+		TryDelete(other);
 	}
 
 	static void ResetDatabaseState() {

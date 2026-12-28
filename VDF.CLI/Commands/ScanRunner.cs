@@ -147,8 +147,16 @@ namespace VDF.CLI.Commands {
 		}
 
 		internal static void WireProgress(ScanEngine engine) {
-			engine.FilesEnumerated += (_, _) =>
+			string? printed = null;
+			void PrintDatabaseRepair() {
+				if (VDF.Core.Utils.DatabaseUtils.LoadProblem is { } problem && problem != printed)
+					Console.Error.WriteLine($"[scan] {printed = problem}");
+			}
+
+			engine.FilesEnumerated += (_, _) => {
+				PrintDatabaseRepair();
 				Console.Error.WriteLine("[scan] File enumeration complete.");
+			};
 
 			engine.BuildingHashesDone += (_, _) =>
 				Console.Error.WriteLine("[scan] Hashing complete.");
@@ -164,12 +172,13 @@ namespace VDF.CLI.Commands {
 
 			engine.ScanDone += (_, _) => {
 				Console.Error.WriteLine();
+				PrintDatabaseRepair();
 				Console.Error.WriteLine("[scan] Comparison complete.");
 			};
 
 			engine.ScanAborted += (_, _) => {
 				Console.Error.WriteLine();
-				Console.Error.WriteLine("[scan] Aborted.");
+				Console.Error.WriteLine(engine.AbortReason is { } reason ? $"[scan] Aborted. {reason}" : "[scan] Aborted.");
 			};
 		}
 

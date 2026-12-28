@@ -40,10 +40,10 @@ namespace VDF.CLI.Commands {
 				DatabaseUtils.CustomDatabaseFolder = folder;
 				DatabaseUtils.InvalidateDatabaseFolder();
 			}
-			if (await ScanEngine.LoadDatabase())
-				return true;
-			Console.Error.WriteLine("Error: the database could not be read. If it is damaged, it is now called ScannedFiles._DAMAGED.db, and the next scan starts a new one.");
-			return false;
+			bool success = await ScanEngine.LoadDatabase();
+			if (DatabaseUtils.LoadProblem is { } loadProblem)
+				Console.Error.WriteLine($"{(success ? "Warning" : "Error")}: {loadProblem}");
+			return success;
 		}
 
 		static Command BuildClean() {
@@ -84,6 +84,7 @@ namespace VDF.CLI.Commands {
 
 				if (count == 0) {
 					// Already in the desired (empty) state — not an error.
+					DatabaseUtils.DeleteBackups();
 					Console.Error.WriteLine("Database is already empty.");
 					return 0;
 				}

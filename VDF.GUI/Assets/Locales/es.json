@@ -370,6 +370,7 @@
 	"Message.CustomDatabaseFolderMissing": "¡La carpeta de base de datos personalizada no existe!",
 	"Message.DatabaseCleaned": "¡Base de datos limpiada!",
 	"Message.DatabaseCleanedOffline": "{0} archivo(s) se conservaron en la base de datos porque su unidad no está conectada.",
+	"Message.DatabaseRepaired": "La base de datos de archivos escaneados estaba dañada y se ha reparado. Si vuelve a ocurrir, es posible que esté fallando la unidad en la que se encuentra.",
 	"Message.DeleteFromDiskPrompt": "¿Qué hacer con los archivos marcados?\n\nSí — eliminar archivos del disco (enviar a la papelera)\nNo — quitar solo de la lista (conservar archivos en el disco)\nCancelar — no hacer nada",
 	"Message.DiscardResultsPrompt": "¿Quieres descartar los resultados e iniciar un nuevo escaneo?",
 	"Message.Done": "¡Hecho!",

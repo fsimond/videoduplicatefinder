@@ -15,6 +15,7 @@
 //
 
 using VDF.Core;
+using VDF.Core.Utils;
 using VDF.Web.Services;
 
 namespace VDF.Web.Tests.Services;
@@ -33,6 +34,7 @@ public sealed class WebSettingsServiceTests : IDisposable {
 	public void Dispose() {
 		WebSettingsService.TestOverrideSettingsPath = null;
 		try { File.Delete(settingsPath); } catch { }
+		try { File.Delete(settingsPath + ".corrupt"); } catch { }
 	}
 
 	[Fact]
@@ -101,5 +103,46 @@ public sealed class WebSettingsServiceTests : IDisposable {
 		File.WriteAllText(settingsPath, "{ this is not json");
 		Assert.False(service.Load(settings)); // corrupt file
 		Assert.Equal(96f, settings.Percent); // Core default untouched
+	}
+
+	// Written into the file itself, it was empty for a moment, and a crash left it like that.
+	[Fact]
+	public void Save_ReplacesTheFile_InsteadOfWritingIntoIt() {
+		string before = settingsPath + ".before";
+		File.WriteAllText(settingsPath, "{ }");
+		HardLinkUtils.CreateHardLink(before, settingsPath); // a second name for the old file
+		try {
+			Assert.True(new WebSettingsService().Save(new Settings()));
+
+			Assert.Contains("IncludeList", File.ReadAllText(settingsPath));
+			Assert.Equal("{ }", File.ReadAllText(before));
+		}
+		finally {
+			File.Delete(before);
+		}
+	}
+
+	// The defaults took its place with the next save, and nobody was told.
+	[Theory]
+	[InlineData("{\"IncludeList\":[\"C:/videos\"],\"Perc")]
+	[InlineData("null")]
+	public void Load_CorruptFile_IsKeptAndReported(string content) {
+		File.WriteAllText(settingsPath, content);
+		var messages = new List<string>();
+		void Listen(LogEntry entry) { lock (messages) messages.Add(entry.Message); }
+		Logger.Instance.LogEntryAdded += Listen;
+		try {
+			var service = new WebSettingsService();
+			Assert.False(service.Load(new Settings()));
+			Assert.True(service.Save(new Settings()));
+		}
+		finally {
+			Logger.Instance.LogEntryAdded -= Listen;
+		}
+
+		Assert.Equal(content, File.ReadAllText(settingsPath + ".corrupt"));
+		lock (messages)
+			Assert.Contains(messages, m => m.Contains(settingsPath + ".corrupt"));
+		Assert.True(new WebSettingsService().Load(new Settings()));
 	}
 }

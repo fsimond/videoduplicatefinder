@@ -107,7 +107,10 @@ namespace VDF.Web.Services {
 			// Skip low-res thumbnail retrieval — WebUI loads HQ thumbnails on demand
 			// via the /thumbnail/hq endpoint. This makes results available immediately.
 			_engine.ScanDone += (_, _) => EndScan(ScanState.Done);
-			_engine.ScanAborted += (_, _) => EndScan(ScanState.Aborted);
+			_engine.ScanAborted += (_, _) => {
+				ErrorMessage = _engine.AbortReason;
+				EndScan(ErrorMessage == null ? ScanState.Aborted : ScanState.Error);
+			};
 		}
 
 		void EndScan(ScanState result) {
@@ -409,7 +412,7 @@ namespace VDF.Web.Services {
 			try {
 				CoreUtils.ThrowIfDatabaseFolderMissing(Settings.CustomDatabaseFolder);
 				if (!await ScanEngine.LoadDatabase(Settings.CustomDatabaseFolder))
-					throw new InvalidDataException("The database could not be read. See the log for details.");
+					throw new InvalidDataException(DatabaseUtils.LoadProblem);
 				return await work();
 			}
 			finally {

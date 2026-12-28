@@ -409,7 +409,7 @@ namespace VDF.GUI.Data {
 
 		public static void SaveSettings(string? path = null) {
 			path = ResolveSettingsPath(path);
-			File.WriteAllText(path, JsonSerializer.Serialize(instance, GuiJsonContext.Default.SettingsFile));
+			AtomicJsonWriter.Write(path, instance, GuiJsonContext.Default.SettingsFile);
 		}
 
 		[JsonPropertyName("UseMica")]

@@ -15,35 +15,19 @@
 //
 
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 namespace VDF.Core.Utils {
-	/// <summary>
-	/// Writes JSON to a file via a temporary sibling and an atomic rename so a crash
-	/// mid-write cannot leave a truncated or empty real file. On Windows
-	/// <c>File.Move(overwrite: true)</c> is implemented atomically (MoveFileEx with
-	/// REPLACE_EXISTING); on POSIX <c>rename(2)</c> is atomic.
-	/// </summary>
+	/// <summary>Writes JSON to a file so that a crash cannot leave a part of it, see <see cref="AtomicFile"/>.</summary>
 	public static class AtomicJsonWriter {
 		// Only the JsonTypeInfo overload exists: the JsonSerializerOptions-based one
 		// carried RequiresUnreferencedCode and was unused.
-		public static async Task WriteAsync<T>(
-			string path,
-			T value,
-			System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo,
-			CancellationToken ct = default) {
+		public static void Write<T>(string path, T value, JsonTypeInfo<T> typeInfo) =>
+			AtomicFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(value, typeInfo));
 
-			string dir = Path.GetDirectoryName(path)!;
-			string tmp = Path.Combine(dir, Path.GetFileName(path) + ".tmp");
-
-			try {
-				await using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, useAsync: true)) {
-					await JsonSerializer.SerializeAsync(fs, value, typeInfo, ct);
-				}
-				File.Move(tmp, path, overwrite: true);
-			}
-			finally {
-				try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
-			}
+		public static async Task WriteAsync<T>(string path, T value, JsonTypeInfo<T> typeInfo, CancellationToken ct = default) {
+			byte[] json = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo); // before the caller goes on and changes the value
+			await Task.Run(() => AtomicFile.Write(path, json), ct);
 		}
 	}
 }

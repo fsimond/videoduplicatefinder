@@ -306,6 +306,12 @@ The scan database (`ScannedFiles.db`) is stored next to the executable if that f
 A custom database folder (`--db` on the command line) has to exist. If its drive is not connected, VDF
 stops with an error instead of starting a new database in the default folder.
 
+`ScannedFiles_backup.db` in the same folder is the database as it was before the last save. If the database
+gets damaged, VDF takes over all entries that are still intact, fills the gaps from the backup, and the next
+scan reads only the files that are still missing. The damaged file is kept as `ScannedFiles._DAMAGED.db`. To
+return to the backup yourself, close VDF and rename it to `ScannedFiles.db`. The backup doubles the space that
+the database needs. VDF gives it up when the disk is too full to save, and deletes it when you clear the database.
+
 ---
 
 # Docker (Web UI)
@@ -377,7 +383,7 @@ docker compose pull && docker compose up -d
 | Volume | Purpose |
 |--------|---------|
 | `/root/.config/VDF` | Settings (`web-settings.json`) and login credentials — mount a named volume here so configuration persists across container updates |
-| `/root/.local/state/VDF` | Scan database (`ScannedFiles.db`) — mount a named volume here so hashed-file data persists across container updates |
+| `/root/.local/state/VDF` | Scan database (`ScannedFiles.db`) and its backup — mount a named volume here so hashed-file data persists across container updates |
 | Your media paths | Mount each media directory you want to scan. Read-only (`:ro`) is recommended, unless you want to delete files in the Web UI. "Delete (trash)" then moves them to a `.Trash-0` folder at the top of that directory, which you empty yourself. |
 
 ### Notes

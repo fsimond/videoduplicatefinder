@@ -18,6 +18,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using VDF.Core;
 using VDF.Core.FFTools;
+using VDF.Core.Utils;
 
 namespace VDF.Web.Services {
 	public sealed class WebSettingsService {
@@ -111,8 +112,8 @@ namespace VDF.Web.Services {
 		public bool Load(Settings s) {
 			if (!File.Exists(SettingsPath)) return false;
 			try {
-				var dto = JsonSerializer.Deserialize(File.ReadAllText(SettingsPath), WebJsonContext.Default.Dto);
-				if (dto == null) return false;
+				var dto = JsonSerializer.Deserialize(File.ReadAllText(SettingsPath), WebJsonContext.Default.Dto)
+					?? throw new JsonException("The file does not contain settings.");
 				foreach (var p in dto.IncludeList) s.IncludeList.Add(p);
 				foreach (var p in dto.BlackList) s.BlackList.Add(p);
 				s.Threshhold = dto.Threshhold;
@@ -172,7 +173,16 @@ namespace VDF.Web.Services {
 				ThumbnailJpegQuality = Math.Clamp(dto.ThumbnailJpegQuality, 10, 95);
 				return true;
 			}
-			catch { return false; }
+			catch (Exception e) {
+				string message = $"The settings in '{SettingsPath}' could not be loaded, so the default settings are used: {e.Message}";
+				try { // the next save replaces the file
+					File.Copy(SettingsPath, SettingsPath + ".corrupt", overwrite: true);
+					message += $" The file was kept as '{SettingsPath}.corrupt'.";
+				}
+				catch (Exception) { }
+				Logger.Instance.Error(message);
+				return false;
+			}
 		}
 
 		public bool Save(Settings s) {
@@ -234,7 +244,7 @@ namespace VDF.Web.Services {
 					ThumbnailWidth = ThumbnailWidth,
 					ThumbnailJpegQuality = ThumbnailJpegQuality,
 				};
-				File.WriteAllText(SettingsPath, JsonSerializer.Serialize(dto, WebJsonContext.Default.Dto));
+				AtomicJsonWriter.Write(SettingsPath, dto, WebJsonContext.Default.Dto);
 				return true;
 			}
 			catch { return false; }

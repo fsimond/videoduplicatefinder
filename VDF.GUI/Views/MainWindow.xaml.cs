@@ -122,9 +122,7 @@ namespace VDF.GUI.Views {
 
 		async void ShowAlgoView() {
 
-			if (File.Exists(FileUtils.SafePathCombine(
-					CoreUtils.ResolveDatabaseFolder(SettingsFile.Instance.CustomDatabaseFolder),
-					"ScannedFiles.db")))
+			if (DatabaseUtils.Exists(CoreUtils.ResolveDatabaseFolder(SettingsFile.Instance.CustomDatabaseFolder)))
 				return;
 
 			while (!this.IsVisible) {

@@ -30,13 +30,15 @@ namespace VDF.Core.Utils {
 		//               length-prefixed FileEntry payload at a time (see
 		//               SerializeDatabaseStreaming). Bounds peak memory so saving a
 		//               multi-million-entry library no longer OOM-kills the process
-		//               mid-save (#814).
+		//               mid-save (#814). Read by DatabaseFileReader.
 		//   "VDFDB001" – whole-graph MemoryPack payload (still read for existing DBs).
 		//   no magic  – protobuf-net database from 3.x / early 4.x, decoded by
 		//               LegacyDatabaseReader.
 		// Any older format is migrated to the newest on the next save.
 		static ReadOnlySpan<byte> FormatMagic => "VDFDB001"u8;
 		static ReadOnlySpan<byte> FormatMagicStreaming => "VDFDB002"u8;
+		/// <summary>Magic, Version and ImageHashPipeline.</summary>
+		const int HeaderSize = 8 + 2 * sizeof(int);
 
 		internal static HashSet<FileEntry> Database => DbWrapper.Entries;
 		internal static int DbVersion => DbWrapper.Version;
@@ -56,86 +58,198 @@ namespace VDF.Core.Utils {
 		internal static string GetDatabaseFolderPath() => DatabaseFolder;
 
 		/// <summary>True when the entries in memory are those of the database in <paramref name="customFolder"/>.</summary>
-		internal static bool IsLoaded(string? customFolder) =>
-			loadedFolder != null && IsSameFolder(loadedFolder, CoreUtils.ResolveDatabaseFolder(customFolder));
+		internal static bool IsLoaded(string? customFolder) => IsInMemory(CoreUtils.ResolveDatabaseFolder(customFolder));
+
+		static bool IsInMemory(string folder) => loadedFolder != null && IsSameFolder(loadedFolder, folder);
+
+		/// <summary>True when this folder has a database, also when a crash kept it from getting its name.</summary>
+		internal static bool Exists(string folder) =>
+			File.Exists(FileUtils.SafePathCombine(folder, DatabaseName)) || File.Exists(FileUtils.SafePathCombine(folder, TempDatabaseName));
 
 		static bool IsSameFolder(string folder, string otherFolder) =>
 			Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)).Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(otherFolder)),
 				CoreUtils.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-		static string CurrentDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, "ScannedFiles.db");
-		static string TempDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, "ScannedFiles_new.db");
+		const string DatabaseName = "ScannedFiles.db", TempDatabaseName = "ScannedFiles_new.db";
+		static string CurrentDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, DatabaseName);
+		/// <summary>The next database while it is written. A crash can leave it behind, complete or not.</summary>
+		static string TempDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, TempDatabaseName);
+		/// <summary>The database as it was before the last save. It fills the gaps when the current one is damaged.</summary>
+		static string BackupDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, "ScannedFiles_backup.db");
+		static string DamagedDatabasePath => FileUtils.SafePathCombine(DatabaseFolder, "ScannedFiles._DAMAGED.db");
+		/// <summary>The current database is damaged, so the next save must not make it the backup.</summary>
+		static bool currentIsDamaged;
 
+		/// <summary>What the user should know about the last <see cref="LoadDatabase"/>: why it failed, or what it repaired.</summary>
+		internal static string? LoadProblem { get; private set; }
+		/// <summary>How long to wait for another program that has the database open.</summary>
+		internal static TimeSpan LockedFileTimeout = TimeSpan.FromSeconds(10);
+
+		/// <summary>
+		/// Reads the database of the current folder. Damaged entries are left out, or taken from the backup.
+		/// False when that is not possible. Then either nothing was changed, because the file cannot be opened,
+		/// or it has no intact entry and was set aside for a new one, which <see cref="IsLoaded"/> tells.
+		/// </summary>
 		internal static bool LoadDatabase() {
-			// Each folder has its own library: without a database in this one it starts empty, instead of
-			// receiving the entries of the folder that was used before.
-			if (loadedFolder != null && !IsSameFolder(loadedFolder, DatabaseFolder))
-				DbWrapper = new();
-			loadedFolder = DatabaseFolder;
-
-			FileInfo databaseFile = new(TempDatabasePath);
-			if (!databaseFile.Exists)
-				databaseFile = new(CurrentDatabasePath);
-
-			if (databaseFile.Exists && databaseFile.Length == 0) //invalid data
-			{
-				databaseFile.Delete();
-				MigrateImageHashesIfNeeded();
-				return true;
-			}
-			if (!databaseFile.Exists) {
-				MigrateImageHashesIfNeeded();
-				return true;
-			}
-
-			Logger.Instance.Info("Found previously scanned files, importing...");
-			var st = Stopwatch.StartNew();
+			LoadProblem = null;
 			try {
-				using var file = new FileStream(databaseFile.FullName, FileMode.Open, FileAccess.Read);
-				Span<byte> header = stackalloc byte[8];
-				int headerRead = file.Read(header);
-				if (headerRead == FormatMagicStreaming.Length && header.SequenceEqual(FormatMagicStreaming)) {
-					DbWrapper = DeserializeDatabaseStreaming(file);
-				}
-				else if (headerRead == FormatMagic.Length && header.SequenceEqual(FormatMagic)) {
-					// A non-empty file that deserializes to null is corrupt, not empty —
-					// throw so the catch below quarantines it instead of silently
-					// replacing the user's database with an empty one (#814).
-					DbWrapper = MemoryPackSerializer.DeserializeAsync<DatabaseWrapper>(file)
-						.AsTask().GetAwaiter().GetResult()
-						?? throw new InvalidDataException("Database payload deserialized to null.");
-				}
-				else {
-					// Legacy protobuf-net database (3.x / early 4.x).
-					file.Position = 0;
-					byte[] raw = new byte[file.Length];
-					file.ReadExactly(raw);
-					DbWrapper = LegacyDatabaseReader.Read(raw);
-					Logger.Instance.Info("Legacy database format detected — it will be stored in the new format on the next save.");
-				}
+				return WaitWhileInUse(ReadDatabase);
 			}
-			catch (Exception ex) {
-				st.Stop();
-				// A broken temp file (e.g. a crash mid-save) must not block startup:
-				// drop it and retry with the real database file.
-				if (databaseFile.FullName == new FileInfo(TempDatabasePath).FullName) {
-					Logger.Instance.Warn($"Importing previously scanned files from '{databaseFile.FullName}' has failed; retrying with the main database file.");
-					try { databaseFile.Delete(); } catch (Exception) { }
-					return LoadDatabase();
+			catch (Exception e) {
+				LoadProblem = $"The database in '{DatabaseFolder}' could not be read, and nothing was changed: {e.Message}";
+				Logger.Instance.Error(LoadProblem);
+				if (loadedFolder != null) { // the entries in memory are still those of this folder
+					CustomDatabaseFolder = loadedFolder;
+					InvalidateDatabaseFolder();
 				}
-				Logger.Instance.Error($"Importing previously scanned files has failed because of: {ex}");
-				try {
-					File.Move(databaseFile.FullName, Path.ChangeExtension(databaseFile.FullName, "_DAMAGED.db"), true);
-				}
-				catch (Exception) { }
 				return false;
 			}
+		}
 
-			st.Stop();
+		/// <summary>Tries again while another program has the file open, but not for longer than <see cref="LockedFileTimeout"/>.</summary>
+		static T WaitWhileInUse<T>(Func<T> access) {
+			var waited = Stopwatch.StartNew();
+			while (true) {
+				try {
+					return access();
+				}
+				catch (Exception e) when (IsInUse(e) && waited.Elapsed < LockedFileTimeout) {
+					Thread.Sleep(250);
+				}
+			}
+		}
+
+		/// <summary>Another program has the file open, or a second VDF has just renamed it.</summary>
+		static bool IsInUse(Exception e) => e is FileNotFoundException || e is IOException && (OperatingSystem.IsWindows()
+			? (e.HResult & 0xFFFF) is 32 or 33 // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+			: e.HResult is 11 or 35); // EWOULDBLOCK on Linux and macOS
+
+		static bool ReadDatabase() {
+			var st = Stopwatch.StartNew();
+			// When the file of an interrupted save is complete, it is the newest state. Otherwise it only counts
+			// if the current database is damaged as well.
+			DatabaseWrapper? current = null, unfinished = ReadDatabaseFile(TempDatabasePath, out bool complete);
+			bool finishSave = complete;
+			if (!complete)
+				current = ReadDatabaseFile(CurrentDatabasePath, out complete);
+			// Each folder has its own library: without a database in this one it starts empty, instead of
+			// receiving the entries of the folder that was used before.
+			DatabaseWrapper inMemory = IsInMemory(DatabaseFolder) ? DbWrapper : new();
+			DatabaseWrapper loaded = finishSave ? unfinished! : current ?? inMemory;
+			bool damaged = !complete && (unfinished ?? current) != null;
+			if (damaged)
+				loaded = MergeIntactEntries(unfinished, current, ReadDatabaseFile(BackupDatabasePath, out _), inMemory);
+			bool nothingLeft = damaged && loaded.Entries.Count == 0;
+			currentIsDamaged = damaged && current != null;
+
+			if (nothingLeft && currentIsDamaged) {
+				if (new FileInfo(CurrentDatabasePath).Length == 0)
+					File.Delete(CurrentDatabasePath);
+				else {
+					File.Move(CurrentDatabasePath, DamagedDatabasePath, true);
+					LoadProblem = $"The database was damaged, and none of its entries could be read. It is now called '{DamagedDatabasePath}', and the next scan starts a new one.";
+					Logger.Instance.Error(LoadProblem);
+				}
+				currentIsDamaged = false;
+			}
+			DbWrapper = loaded;
+			loadedFolder = DatabaseFolder;
+			MigrateImageHashesIfNeeded(DbWrapper);
+			if (LoadProblem != null)
+				return false;
+			if (unfinished == null && current == null)
+				return true;
+
 			Logger.Instance.Info($"Previously scanned files imported. {Database.Count:N0} files in {st.Elapsed}");
-			MigrateImageHashesIfNeeded();
 			HealPoisonedFingerprintsIfNeeded();
+			if (damaged && !nothingLeft) {
+				LoadProblem = $"The database was damaged. {Database.Count:N0} entries were recovered. Files that are missing now are read again by the next scan." +
+					(currentIsDamaged ? $" The damaged database is kept as '{DamagedDatabasePath}'." : string.Empty);
+				Logger.Instance.Warn(LoadProblem);
+			}
+			try {
+				if (damaged && !nothingLeft)
+					SaveDatabase();
+				else if (finishSave)
+					ReplaceCurrentDatabase();
+				else if (unfinished != null)
+					File.Delete(TempDatabasePath);
+			}
+			catch (Exception e) {
+				Logger.Instance.Warn($"The database was read, but its files could not be put in order: {e.Message}");
+			}
 			return true;
+		}
+
+		/// <summary>Reads one database file as far as it is intact. Null when there is none.</summary>
+		static DatabaseWrapper? ReadDatabaseFile(string path, out bool complete) {
+			complete = false;
+			if (!File.Exists(path))
+				return null;
+			// Not while a second VDF is still writing it.
+			FileShare share = path == TempDatabasePath ? FileShare.None : FileShare.Read | FileShare.Delete;
+			using var file = new FileStream(path, FileMode.Open, FileAccess.Read, share, bufferSize: 1);
+			Logger.Instance.Info($"Found previously scanned files, importing '{Path.GetFileName(path)}'...");
+			var content = new DatabaseWrapper { Version = UnknownVersion };
+			if (file.Length == 0)
+				return content;
+
+			var reader = new DatabaseFileReader(file);
+			ReadOnlySpan<byte> header = reader.Peek(0, HeaderSize);
+			bool intactStart = header.Length == HeaderSize && header.StartsWith(FormatMagicStreaming);
+			if (intactStart) {
+				content.Version = BinaryPrimitives.ReadInt32LittleEndian(header[FormatMagicStreaming.Length..]);
+				content.ImageHashPipeline = BinaryPrimitives.ReadInt32LittleEndian(header[(FormatMagicStreaming.Length + sizeof(int))..]);
+			}
+			else {
+				try {
+					content = ReadOlderFormat(file);
+					complete = true;
+					return content;
+				}
+				catch (Exception e) {
+					Logger.Instance.Warn($"'{path}' does not start like a database: {e.Message}");
+				}
+			}
+			reader.ReadEntries(intactStart ? HeaderSize : 0, content.Entries);
+			complete = intactStart && reader.DamagedPlaces == 0;
+			if (!complete)
+				Logger.Instance.Warn($"'{path}' is not complete or damaged in {reader.DamagedPlaces:N0} place(s). {content.Entries.Count:N0} of its entries are intact.");
+			return content;
+		}
+
+		static DatabaseWrapper ReadOlderFormat(FileStream file) {
+			file.Position = 0;
+			Span<byte> magic = stackalloc byte[8];
+			if (file.ReadAtLeast(magic, magic.Length, throwOnEndOfStream: false) == magic.Length && magic.SequenceEqual(FormatMagic)) {
+				// A non-empty file that deserializes to null is corrupt, not empty (#814).
+				return MemoryPackSerializer.DeserializeAsync<DatabaseWrapper>(file)
+					.AsTask().GetAwaiter().GetResult()
+					?? throw new InvalidDataException("Database payload deserialized to null.");
+			}
+			// Legacy protobuf-net database (3.x / early 4.x).
+			file.Position = 0;
+			byte[] raw = new byte[file.Length];
+			file.ReadExactly(raw);
+			DatabaseWrapper legacy = LegacyDatabaseReader.Read(raw);
+			Logger.Instance.Info("Legacy database format detected — it will be stored in the new format on the next save.");
+			return legacy;
+		}
+
+		/// <summary>The version of a file whose start is damaged.</summary>
+		const int UnknownVersion = -1;
+
+		/// <summary>One database from the intact entries of several. The first one that knows a file counts, so the newest comes first.</summary>
+		static DatabaseWrapper MergeIntactEntries(params DatabaseWrapper?[] databases) {
+			DatabaseWrapper header = databases.First(d => d is { Version: not UnknownVersion })!;
+			var merged = new DatabaseWrapper { Version = header.Version, ImageHashPipeline = CurrentImageHashPipeline };
+			foreach (DatabaseWrapper database in databases.OfType<DatabaseWrapper>()) {
+				if (database.Version == UnknownVersion)
+					database.ImageHashPipeline = header.ImageHashPipeline;
+				MigrateImageHashesIfNeeded(database);
+				merged.Entries.UnionWith(database.Entries);
+			}
+			return merged;
 		}
 
 		// Stopping a scan on builds before the Stop-cancellation fix (fa902d3) could leave entries
@@ -176,11 +290,11 @@ namespace VDF.Core.Utils {
 		/// re-hash at one decode per file. Videos are unaffected (always FFmpeg-hashed).
 		/// </summary>
 		internal const int CurrentImageHashPipeline = 1;
-		static void MigrateImageHashesIfNeeded() {
-			if (DbWrapper.ImageHashPipeline >= CurrentImageHashPipeline)
+		static void MigrateImageHashesIfNeeded(DatabaseWrapper wrapper) {
+			if (wrapper.ImageHashPipeline >= CurrentImageHashPipeline)
 				return;
 			int cleared = 0;
-			foreach (FileEntry entry in DbWrapper.Entries) {
+			foreach (FileEntry entry in wrapper.Entries) {
 				if (!entry.IsImage)
 					continue;
 				if (entry.grayBytes.Count > 0 || entry.PHashes.Count > 0 || entry.Flags.Has(EntryFlags.TooDark)) {
@@ -190,7 +304,7 @@ namespace VDF.Core.Utils {
 					cleared++;
 				}
 			}
-			DbWrapper.ImageHashPipeline = CurrentImageHashPipeline;
+			wrapper.ImageHashPipeline = CurrentImageHashPipeline;
 			if (cleared > 0)
 				Logger.Instance.Info($"Image hash migration: cleared cached hashes of {cleared:N0} image(s) — they will be re-hashed with the FFmpeg pipeline on the next scan.");
 		}
@@ -230,12 +344,20 @@ namespace VDF.Core.Utils {
 			return (removed, offline);
 		}
 		internal static void SaveDatabase() {
+			// A database that could not be read must not be replaced by the entries of another folder, or by none.
+			if (!IsInMemory(DatabaseFolder) && Exists(DatabaseFolder))
+				throw new InvalidOperationException($"The database in '{DatabaseFolder}' was not saved, because the one that is there has not been read.");
 			Logger.Instance.Info($"Save scanned files to disk ({Database.Count:N0} files).");
 
-			using (FileStream stream = new(TempDatabasePath, FileMode.Create))
-				SerializeDatabaseStreaming(stream, DbWrapper);
-			//Reason: https://github.com/0x90d/videoduplicatefinder/issues/247
-			File.Move(TempDatabasePath, CurrentDatabasePath, true);
+			try {
+				WriteTempDatabase();
+			}
+			catch (IOException e) when (AtomicFile.IsDiskFull(e) && !currentIsDamaged && File.Exists(BackupDatabasePath)) {
+				Logger.Instance.Warn("The disk is full, so the backup of the database is deleted to make room for the new one.");
+				File.Delete(BackupDatabasePath);
+				WriteTempDatabase();
+			}
+			ReplaceCurrentDatabase();
 			loadedFolder = DatabaseFolder;
 
 			if (pendingFingerprintHealMarker) {
@@ -247,6 +369,39 @@ namespace VDF.Core.Utils {
 			}
 		}
 
+		/// <summary>Writes the entries in memory to the disk. When it is too full for them, no part of them stays there.</summary>
+		static void WriteTempDatabase() {
+			try {
+				using FileStream stream = WaitWhileInUse(() => new FileStream(TempDatabasePath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16));
+				SerializeDatabaseStreaming(stream, DbWrapper);
+				stream.Flush(flushToDisk: true); // or else a power cut can leave the file with its new name, but without its content
+			}
+			catch (IOException e) when (AtomicFile.IsDiskFull(e)) {
+				File.Delete(TempDatabasePath);
+				throw;
+			}
+		}
+
+		/// <summary>The current database becomes the backup, and the one that was just written takes its place.</summary>
+		static void ReplaceCurrentDatabase() {
+			// If the program ends between the two moves, LoadDatabase finds the new one under its temporary name.
+			try {
+				if (File.Exists(CurrentDatabasePath))
+					Move(CurrentDatabasePath, currentIsDamaged ? DamagedDatabasePath : BackupDatabasePath);
+			}
+			catch (Exception e) {
+				Logger.Instance.Warn($"The previous database could not be kept as a backup: {e.Message}");
+			}
+			//Reason: https://github.com/0x90d/videoduplicatefinder/issues/247
+			Move(TempDatabasePath, CurrentDatabasePath);
+			currentIsDamaged = false;
+
+			static void Move(string file, string name) => WaitWhileInUse(() => {
+				File.Move(file, name, overwrite: true);
+				return true;
+			});
+		}
+
 		/// <summary>
 		/// Writes the database one <see cref="FileEntry"/> at a time so peak memory stays
 		/// at a single serialized entry regardless of how many entries there are. The old
@@ -255,8 +410,10 @@ namespace VDF.Core.Utils {
 		/// graph, which got the process OOM-killed mid-save (#814).
 		///
 		/// Layout: magic | Version (int32 LE) | ImageHashPipeline (int32 LE) |
-		///         repeated [ entryLength (int32 LE >= 0) | MemoryPack(FileEntry) ] |
+		///         repeated [ entryLength (int32 LE >= 0) | MemoryPack(FileEntry) | checksum (uint32 LE) ] |
 		///         terminator (int32 LE == -1).
+		/// The checksum is part of entryLength, so versions that do not know it read the file as before. It tells
+		/// a damaged entry from an intact one; most damage would otherwise go unnoticed and falsify matches.
 		/// </summary>
 		static void SerializeDatabaseStreaming(Stream stream, DatabaseWrapper wrapper) {
 			stream.Write(FormatMagicStreaming);
@@ -285,9 +442,11 @@ namespace VDF.Core.Utils {
 					skipped++;
 					continue;
 				}
-				BinaryPrimitives.WriteInt32LittleEndian(intBuf, buffer.WrittenCount);
+				BinaryPrimitives.WriteInt32LittleEndian(intBuf, buffer.WrittenCount + DatabaseFileReader.ChecksumSize);
 				stream.Write(intBuf);
 				stream.Write(buffer.WrittenSpan);
+				BinaryPrimitives.WriteUInt32LittleEndian(intBuf, DatabaseFileReader.Checksum(buffer.WrittenSpan));
+				stream.Write(intBuf);
 			}
 			BinaryPrimitives.WriteInt32LittleEndian(intBuf, -1);
 			stream.Write(intBuf);
@@ -296,40 +455,15 @@ namespace VDF.Core.Utils {
 				Logger.Instance.Info($"Database checkpoint skipped {skipped:N0} entries still being hashed; they will be saved on the next checkpoint.");
 		}
 
-		/// <summary>
-		/// Reads the streaming format written by <see cref="SerializeDatabaseStreaming"/>.
-		/// A truncated file (e.g. a crash mid-save) runs out of bytes before the terminator
-		/// and throws, which the caller treats as a load failure — so a half-written temp
-		/// file never masquerades as an empty database.
-		/// </summary>
-		static DatabaseWrapper DeserializeDatabaseStreaming(Stream stream) {
-			var wrapper = new DatabaseWrapper { Entries = new() };
-			Span<byte> intBuf = stackalloc byte[sizeof(int)];
-			stream.ReadExactly(intBuf);
-			wrapper.Version = BinaryPrimitives.ReadInt32LittleEndian(intBuf);
-			stream.ReadExactly(intBuf);
-			wrapper.ImageHashPipeline = BinaryPrimitives.ReadInt32LittleEndian(intBuf);
-
-			byte[] buffer = new byte[1 << 16];
-			while (true) {
-				stream.ReadExactly(intBuf);
-				int length = BinaryPrimitives.ReadInt32LittleEndian(intBuf);
-				if (length == -1)
-					break;
-				if (length < 0)
-					throw new InvalidDataException($"Corrupt database: negative entry length {length}.");
-				if (length > buffer.Length)
-					buffer = new byte[length];
-				stream.ReadExactly(buffer.AsSpan(0, length));
-				FileEntry entry = MemoryPackSerializer.Deserialize<FileEntry>(buffer.AsSpan(0, length))
-					?? throw new InvalidDataException("Corrupt database: an entry deserialized to null.");
-				wrapper.Entries.Add(entry);
-			}
-			return wrapper;
-		}
 		internal static void ClearDatabase() {
 			Database.Clear();
 			SaveDatabase();
+			DeleteBackups();
+		}
+		/// <summary>Deletes what is left of former entries in other files. Clearing the database promises to delete all data.</summary>
+		internal static void DeleteBackups() {
+			File.Delete(BackupDatabasePath);
+			File.Delete(DamagedDatabasePath);
 		}
 		/// <summary>The database entry for <paramref name="path"/>, without touching the file (it may be gone).</summary>
 		internal static FileEntry? FindByPath(string path) =>

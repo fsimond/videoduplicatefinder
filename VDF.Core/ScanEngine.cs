@@ -449,6 +449,7 @@ namespace VDF.Core {
 					return false;
 				}
 				isScanning = true;
+				AbortReason = null;
 				previous = cancelationTokenSource;
 				cancelationTokenSource = new CancellationTokenSource();
 				pauseTokenSource = new PauseTokenSource();
@@ -517,6 +518,9 @@ namespace VDF.Core {
 			}
 		}
 
+		/// <summary>The error that ended the last scan. Null when there was none, also when the scan was stopped.</summary>
+		public string? AbortReason { get; private set; }
+
 		/// <summary>
 		/// Ends a scan that was stopped or whose task died on an exception. StartSearch/StartCompare
 		/// are async void, so anything escaping them lands on the UI thread's
@@ -533,8 +537,10 @@ namespace VDF.Core {
 			compareIsChainedToSearch = false;
 			if (ex is OperationCanceledException)
 				Logger.Instance.Info(T("Log.ScanAborted"));
-			else
+			else {
+				AbortReason = ex.Message;
 				Logger.Instance.Error($"Scan aborted because of an unexpected error: {ex}");
+			}
 			SearchTimer.Stop();
 			ElapsedTimer.Stop();
 			EndScan();
@@ -572,6 +578,12 @@ namespace VDF.Core {
 			CoreUtils.ThrowIfDatabaseFolderMissing(Settings.CustomDatabaseFolder);
 			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 			DatabaseUtils.InvalidateDatabaseFolder();
+		}
+
+		/// <summary>A scan without the entries of its database would replace it with the few files that it finds itself.</summary>
+		void LoadDatabaseForScan() {
+			if (!DatabaseUtils.LoadDatabase() && !DatabaseUtils.IsLoaded(Settings.CustomDatabaseFolder))
+				throw new IOException(DatabaseUtils.LoadProblem);
 		}
 
 		void BuildPositionList() {
@@ -654,7 +666,7 @@ namespace VDF.Core {
 				// Also a compare-only concern: the database is normally loaded by
 				// StartSearch's BuildFileList, which never ran in this process (issue #790).
 				UseConfiguredDatabaseFolder();
-				DatabaseUtils.LoadDatabase();
+				LoadDatabaseForScan();
 				// The invalid flag is not persisted and defaults to true; it is normally
 				// cleared per entry by StartSearch's hashing pass. Without this pass a
 				// compare-only run sees every imported entry as invalid (0 files compared).
@@ -808,7 +820,7 @@ namespace VDF.Core {
 
 		Task BuildFileList(CancellationToken cancellationToken) => Task.Run(() => {
 
-			DatabaseUtils.LoadDatabase();
+			LoadDatabaseForScan();
 			QuarantineCrashSuspects();
 			if (DatabaseUtils.DbVersion < 2) {
 				// Legacy 16x16 gray data cannot produce pHashes — neither the pHash mode
