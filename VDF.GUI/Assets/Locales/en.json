@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "Compare horizontally flipped",
 	"Settings.Row.Flip.Desc": "Catches mirror-image re-uploads; matches are marked as flipped in the results. Cost: roughly doubles the comparison work.",
 	"Settings.Row.IgnoreBW.Title": "Ignore black / white pixels",
-	"Settings.Row.IgnoreBW.Desc": "Letterboxed or bordered copies match their clean originals, unless the bars or borders take up much of the picture. In rare cases this can cause false positives. Slightly slower.",
+	"Settings.Row.IgnoreBW.Desc": "Bordered copies match their clean originals, unless the borders take up much of the picture. In rare cases this can cause false positives. Slightly slower. Not needed to find copies with black bars.",
 	"Settings.Row.IgnoreBW.Black": "black",
 	"Settings.Row.IgnoreBW.White": "white",
 	"Settings.Row.Thumbnails.Title": "Frames sampled per video",

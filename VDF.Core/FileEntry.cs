@@ -130,7 +130,14 @@ namespace VDF.Core {
 		// these instead of probing Dictionary<double,...> with computed keys and hashing
 		// the full path string for every candidate pair.
 		[MemoryPackIgnore]
-		internal byte[]?[]? compareGray;
+		internal byte[]?[]? compareGray {
+			get;
+			set {
+				field = value;
+				comparePicture = null;
+				compareHasBars = false;
+			}
+		}
 		[MemoryPackIgnore]
 		internal ulong?[]? comparePHashes;
 		// AI-pass snapshot, aligned like compareGray: the entry's quantized embeddings and,
@@ -142,6 +149,17 @@ namespace VDF.Core {
 		internal bool[]? compareEmbeddingValid;
 		[MemoryPackIgnore]
 		internal int compareIndex;
+		// What compareGray shows inside its black bars, known after FindBars. Nearly every pair only asks
+		// whether there are any, so that is kept here.
+		[MemoryPackIgnore]
+		internal PictureInBars? comparePicture { get; private set; }
+		[MemoryPackIgnore]
+		internal bool compareHasBars { get; private set; }
+		internal void FindBars() {
+			comparePicture = new PictureInBars(compareGray!);
+			compareHasBars = comparePicture.HasBars;
+			compareNextSecond?.FindBars();
+		}
 		// ForNextFullSecond with its own compareGray and comparePHashes, for comparing this video
 		// with those just past that second. Null when there are no such samples.
 		[MemoryPackIgnore]

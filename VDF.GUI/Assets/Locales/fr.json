@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "Comparer les miroirs horizontaux",
 	"Settings.Row.Flip.Desc": "Détecte les rééditions en miroir ; les correspondances sont marquées comme retournées dans les résultats. Coût : double environ le travail de comparaison.",
 	"Settings.Row.IgnoreBW.Title": "Ignorer les pixels noirs / blancs",
-	"Settings.Row.IgnoreBW.Desc": "Les copies avec bandes ou bordures correspondent à leurs originaux sans bordure, sauf si les bandes ou bordures occupent une grande partie de l'image. Peut rarement causer des faux positifs. Légèrement plus lent.",
+	"Settings.Row.IgnoreBW.Desc": "Les copies avec bordures correspondent à leurs originaux sans bordure, sauf si les bordures occupent une grande partie de l'image. Peut rarement causer des faux positifs. Légèrement plus lent. Inutile pour trouver les copies avec des bandes noires.",
 	"Settings.Row.IgnoreBW.Black": "noirs",
 	"Settings.Row.IgnoreBW.White": "blancs",
 	"Settings.Row.Thumbnails.Title": "Images échantillonnées par vidéo",

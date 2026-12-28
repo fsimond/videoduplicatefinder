@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "比较水平翻转",
 	"Settings.Row.Flip.Desc": "可发现镜像翻转的重复上传；匹配结果会标记为已翻转。代价：比较工作量约增加一倍。",
 	"Settings.Row.IgnoreBW.Title": "忽略黑色 / 白色像素",
-	"Settings.Row.IgnoreBW.Desc": "带黑边或边框的副本可与无边框原件匹配，除非黑边或边框占据画面的很大一部分。极少数情况下可能产生误报。速度略慢。",
+	"Settings.Row.IgnoreBW.Desc": "带边框的副本可与无边框原件匹配，除非边框占据画面的很大一部分。极少数情况下可能产生误报。速度略慢。查找带黑边的副本不需要此选项。",
 	"Settings.Row.IgnoreBW.Black": "黑",
 	"Settings.Row.IgnoreBW.White": "白",
 	"Settings.Row.Thumbnails.Title": "每个视频采样的帧数",

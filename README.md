@@ -7,6 +7,7 @@ Video Duplicate Finder is a cross-platform software to find duplicated video (an
 - Ultra fast rescan
 - Uses FFmpeg's libraries directly, which is often several times faster than starting the ffmpeg program for every frame
 - Finds duplicate videos / images based on similarity (optional scan against pHash at zero cost)
+- Finds copies with black bars around the picture (letterbox, pillarbox, upright videos in a wide frame)
 - Partial clip detection — finds when a shorter video is a partial clip of a longer one (audio fingerprinting)
 - Optional AI matching — neural image embeddings find cropped, mirrored, zoomed and heavily edited copies the classic methods miss, and locate trimmed clips inside longer recordings without needing audio. Runs 100% locally.
 - Desktop GUI (Windows, Linux, macOS)

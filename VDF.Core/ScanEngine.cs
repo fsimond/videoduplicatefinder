@@ -977,7 +977,7 @@ namespace VDF.Core {
 				reason = "file has been manually excluded";
 				return true;
 			}
-			if (entry.Flags.Has(EntryFlags.TooDark) && !(resampleVideo && File.Exists(entry.Path))) {
+			if (IsTooDark(entry) && !(resampleVideo && File.Exists(entry.Path))) {
 				reason = "file is marked as too dark";
 				return true;
 			}
@@ -1042,6 +1042,25 @@ namespace VDF.Core {
 
 			return false;
 		}
+
+		/// <summary>
+		/// Whether an earlier scan marked this file as too dark to be compared. Older versions took black
+		/// bars for a part of the picture and so marked videos with large bars as well. That mark is taken
+		/// back here, by the frames they stored. For images they stored none.
+		/// </summary>
+		bool IsTooDark(FileEntry entry) {
+			if (!entry.Flags.Has(EntryFlags.TooDark))
+				return false;
+			if (entry.mediaInfo == null || entry.grayBytes == null)
+				return true;
+			byte[][] frames = positionList.Select(p => entry.grayBytes.GetValueOrDefault(GetGrayBytesIndex(entry, p)))
+				.Where(gray => gray?.Length == GrayBytesUtils.GrayByteValueLength).ToArray()!;
+			if (frames.Length == 0 || BlackBars.AreTooDark(frames))
+				return true;
+			entry.Flags.Set(EntryFlags.TooDark, false);
+			return false;
+		}
+
 		bool InvalidEntryForDuplicateCheck(FileEntry entry) =>
 			entry.invalid || entry.mediaInfo == null || entry.Flags.Has(EntryFlags.ThumbnailError) || (!entry.IsImage && entry.grayBytes.Count < Settings.ThumbnailCount);
 
@@ -1977,16 +1996,43 @@ namespace VDF.Core {
 			return true;
 		}
 
+		/// <summary>
+		/// Compares two files by their frames and, when that is no match and their black bars differ, by the
+		/// pictures inside the bars.
+		/// </summary>
 		bool CheckIfDuplicateClassic(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference, out DuplicateFlags algorithms) {
-			byte[]?[] grayBytes = overrideGray ?? entry.compareGray!;
+			byte[]?[] gray = overrideGray ?? entry.compareGray!, compGray = compItem.compareGray!;
+			ulong?[]? pHashes = overrideGray != null ? overridePHashes : entry.comparePHashes, compPHashes = compItem.comparePHashes;
+			bool match = CompareFrames(gray, pHashes, compGray, compPHashes, entry.IsImage, 0, out difference, out algorithms);
+			if (!entry.compareHasBars && !compItem.compareHasBars)
+				return match;
+
+			// Bars that both files have make frames more alike. Leaving them out never turns a mismatch into a match.
+			var bars = new BarsOfPair(entry.comparePicture!, flipped: overrideGray != null, compItem.comparePicture!);
+			if (match && bars.ComparesFrames) {
+				int uncounted = bars.GetUncounted(Settings.IgnoreBlackPixels);
+				if (uncounted == 0 || CompareFrames(gray, pHashes, compGray, compPHashes, entry.IsImage, uncounted, out difference, out algorithms))
+					return true;
+			}
+			difference = 1f;
+			algorithms = DuplicateFlags.None;
+			if (!bars.ComparesPictures)
+				return false;
+			(gray, compGray) = BlackBars.CutOff(gray, bars.AreaA, compGray, bars.AreaB);
+			if (!entry.IsImage && (Settings.UsePHashing || Settings.CombineGrayscaleAndPHash))
+				(pHashes, compPHashes) = (ComputePHashesFromGray(gray), ComputePHashesFromGray(compGray));
+			return CompareFrames(gray, pHashes, compGray, compPHashes, entry.IsImage, 0, out difference, out algorithms);
+		}
+
+		bool CompareFrames(byte[]?[] gray, ulong?[]? pHashes, byte[]?[] compGray, ulong?[]? compPHashes, bool isImage, int uncounted, out float difference, out DuplicateFlags algorithms) {
 			bool ignoreBlackPixels = Settings.IgnoreBlackPixels;
 			bool ignoreWhitePixels = Settings.IgnoreWhitePixels;
 			algorithms = DuplicateFlags.None;
 			difference = 1f;
 
-			if (entry.IsImage) {
-				FrameDifference image = default;
-				image.Add(grayBytes[0]!, compItem.compareGray![0]!, ignoreBlackPixels, ignoreWhitePixels);
+			if (isImage) {
+				var image = new FrameDifference(uncounted);
+				image.Add(gray[0]!, compGray[0]!, ignoreBlackPixels, ignoreWhitePixels);
 				difference = image.Value;
 				bool isImageDuplicate = difference <= 1.0f - Settings.Percent / 100f;
 				// Images always compare by grayscale (single frame; the pHash quorum has
@@ -2001,8 +2047,8 @@ namespace VDF.Core {
 				// match makes the pair a duplicate; the flags record which one(s) found
 				// it, and when both did the better (smaller) difference is reported —
 				// the same rule the flip-vs-normal selection uses.
-				bool grayMatched = TryCompareGrayVideos(grayBytes, compItem, ignoreBlackPixels, ignoreWhitePixels, out float grayDifference);
-				bool pHashMatched = TryComparePHashes(overrideGray != null ? overridePHashes : entry.comparePHashes, compItem.comparePHashes, out float pHashDifference);
+				bool grayMatched = TryCompareGrayVideos(gray, compGray, uncounted, ignoreBlackPixels, ignoreWhitePixels, out float grayDifference);
+				bool pHashMatched = TryComparePHashes(pHashes, compPHashes, out float pHashDifference);
 				if (!grayMatched && !pHashMatched)
 					return false;
 				if (grayMatched)
@@ -2015,9 +2061,9 @@ namespace VDF.Core {
 			}
 
 			if (Settings.UsePHashing)
-				return TryComparePHashes(overrideGray != null ? overridePHashes : entry.comparePHashes, compItem.comparePHashes, out difference);
+				return TryComparePHashes(pHashes, compPHashes, out difference);
 
-			return TryCompareGrayVideos(grayBytes, compItem, ignoreBlackPixels, ignoreWhitePixels, out difference);
+			return TryCompareGrayVideos(gray, compGray, uncounted, ignoreBlackPixels, ignoreWhitePixels, out difference);
 		}
 
 		bool TryComparePHashes(ulong?[]? phashes, ulong?[]? phashesComp, out float difference) {
@@ -2081,12 +2127,11 @@ namespace VDF.Core {
 				? precomputed
 				: Math.Max(1, (int)Math.Ceiling(sampleCount * Math.Clamp(Settings.PHashRequiredMatchingSampleRatio, 0.01f, 1f)));
 
-		bool TryCompareGrayVideos(byte[]?[] grayBytes, FileEntry compItem, bool ignoreBlackPixels, bool ignoreWhitePixels, out float difference) {
+		bool TryCompareGrayVideos(byte[]?[] grayBytes, byte[]?[] compGray, int uncounted, bool ignoreBlackPixels, bool ignoreWhitePixels, out float difference) {
 			difference = 1f;
-			byte[]?[] compGray = compItem.compareGray!;
 			float differenceLimit = 1.0f - Settings.Percent / 100f;
 			int allowedGaps = grayBytes.Length - FileEntry.RequiredFrames(grayBytes.Length);
-			FrameDifference video = default;
+			var video = new FrameDifference(uncounted);
 			for (int j = 0; j < grayBytes.Length; j++) {
 				if (grayBytes[j] is not { } frame || compGray[j] is not { } compFrame) {
 					if (--allowedGaps < 0)
@@ -2152,6 +2197,8 @@ namespace VDF.Core {
 						droppedSnapshots++;
 				}
 				ScanList = validated;
+				// Once per file and before comparing: all threads start with the same files, so each would do it again.
+				Parallel.ForEach(ScanList, new ParallelOptions { MaxDegreeOfParallelism = MatchingParallelDegree }, entry => entry.FindBars());
 				// The snapshots now hold references to every embedding this compare needs;
 				// drop the store so the sidecar's memory is reclaimable after the phase.
 				unionEmbeddingStore = null;
@@ -3638,7 +3685,7 @@ namespace VDF.Core {
 					}
 				}
 
-				if (!GrayBytesUtils.VerifyGrayScaleValues(grayBytes)) {
+				if (BlackBars.AreTooDark([grayBytes])) {
 					imageFile.Flags.Set(EntryFlags.TooDark);
 					Logger.Instance.Warn($"Graybytes too dark of: {imageFile.Path}");
 					return false;

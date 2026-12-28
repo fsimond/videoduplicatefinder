@@ -41,8 +41,12 @@ namespace VDF.Core.Utils {
 		/// <summary>Neither does black against white: the same drawing on a dark and on a bright background.</summary>
 		const byte MaxHiddenDifference = GrayBytesUtils.WhitePixelLimit - GrayBytesUtils.BlackPixelLimit - 1;
 
+		readonly int uncounted;
 		long sum;
 		int compared, hidden;
+
+		/// <param name="uncounted">How many pixels of every frame to leave out, equal in both files (<see cref="BarsOfPair.GetUncounted"/>).</param>
+		internal FrameDifference(int uncounted) => this.uncounted = uncounted;
 
 		/// <summary>From 0 for equal pictures to 1; NaN when every pixel was left out.</summary>
 		internal readonly float Value => ValueWith(0);
@@ -51,11 +55,11 @@ namespace VDF.Core.Utils {
 		internal readonly float HiddenShare => hidden == 0 ? 0f : (float)hidden / (hidden + compared);
 
 		/// <summary>The lowest <see cref="Value"/> that is still possible with this many more frames.</summary>
-		internal readonly float LowestWith(int framesLeft) => ValueWith(framesLeft * GrayBytesUtils.GrayByteValueLength);
+		internal readonly float LowestWith(int framesLeft) => ValueWith(framesLeft * (GrayBytesUtils.GrayByteValueLength - uncounted));
 
 		readonly float ValueWith(int equalPixels) {
 			int pixels = compared + equalPixels;
-			if (pixels == 0)
+			if (pixels <= 0)
 				return float.NaN;
 			float difference = (float)sum / pixels / GrayBytesUtils.BrightnessScalePerPixel;
 			float hiddenTooMany = hidden - FreeHiddenShare * (hidden + pixels);
@@ -65,6 +69,7 @@ namespace VDF.Core.Utils {
 		}
 
 		internal void Add(byte[] img1, byte[] img2, bool ignoreBlackPixels, bool ignoreWhitePixels) {
+			compared -= uncounted;
 			if (!ignoreBlackPixels && !ignoreWhitePixels) {
 				sum += GrayBytesUtils.SumOfDifferences(img1, img2);
 				compared += img1.Length;

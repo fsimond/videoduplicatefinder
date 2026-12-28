@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "Comparar espelhado horizontalmente",
 	"Settings.Row.Flip.Desc": "Detecta reenvios espelhados; as correspondências são marcadas como invertidas nos resultados. Custo: aproximadamente dobra o trabalho de comparação.",
 	"Settings.Row.IgnoreBW.Title": "Ignorar pixels pretos / brancos",
-	"Settings.Row.IgnoreBW.Desc": "Cópias com barras ou bordas correspondem aos originais limpos, a menos que as barras ou bordas ocupem grande parte da imagem. Em casos raros pode causar falsos positivos. Um pouco mais lento.",
+	"Settings.Row.IgnoreBW.Desc": "Cópias com bordas correspondem aos originais limpos, a menos que as bordas ocupem grande parte da imagem. Em casos raros pode causar falsos positivos. Um pouco mais lento. Não é necessário para encontrar cópias com barras pretas.",
 	"Settings.Row.IgnoreBW.Black": "pretos",
 	"Settings.Row.IgnoreBW.White": "brancos",
 	"Settings.Row.Thumbnails.Title": "Quadros amostrados por vídeo",
