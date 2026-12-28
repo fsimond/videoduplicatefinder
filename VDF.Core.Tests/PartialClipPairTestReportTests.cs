@@ -39,7 +39,11 @@ public class PartialClipPairTestReportTests {
 		uint[] source = Enumerable.Range(0, 60).Select(_ => (uint)random.NextInt64(1L << 32)).ToArray();
 		uint mask = (uint)((1L << wrongBits) - 1);
 		uint[] clip = source.Skip(ClipOffset).Take(ClipSeconds).Select(block => block ^ mask).ToArray();
+		return Test(source, clip, read);
+	}
 
+	static (bool Detected, string Report, List<string> Failures, List<string> Hints) Test(
+		uint[] source, uint[] clip, Func<uint[], uint[][]?>? read) {
 		var engine = new ScanEngine();
 		engine.Settings.PartialClipSimilarityThreshold = 0.8;
 		engine.Settings.PartialClipRequireVisualMatch = false;
@@ -94,8 +98,54 @@ public class PartialClipPairTestReportTests {
 
 		Assert.True(detected);
 		Assert.Contains("Best audio match: 87.5% at offset 7.0s", report);
+		Assert.DoesNotContain("Not convincing yet", report);
+		Assert.Contains("identical — required: at least 50%", report);
 		Assert.Contains("PASS", report);
 		Assert.Empty(failures);
 		Assert.Empty(hints);
+	}
+
+	/// <summary>Two recordings of steady noise are 94% alike, which says nothing: the test has to explain that.</summary>
+	[Fact]
+	public void MatchThatChanceExplains_FailsAndSaysSo() {
+		const uint hiss = 0x3719F326;
+		uint[] source = Enumerable.Range(0, 60).Select(i => hiss ^ 1u << i % 7).ToArray();
+		uint[] clip = Enumerable.Range(0, ClipSeconds).Select(i => hiss ^ 1u << 20 + i % 5).ToArray();
+
+		var (detected, report, failures, hints) = Test(source, clip, _ => null);
+
+		Assert.False(detected);
+		Assert.Contains("Best audio match: 93.75% at offset 0.0s", report);
+		Assert.Contains("Compared with chance: 0.0% of the way", report);
+		Assert.Contains("FAIL — the audio is hardly more alike than two unrelated recordings can be", report);
+		Assert.DoesNotContain("PASS", report);
+		Assert.Contains("may be chance", Assert.Single(failures));
+		Assert.Empty(hints); // a lower threshold would not help
+	}
+
+	[Fact]
+	public void PairBelowTheThreshold_ThatALowerOneWouldNotCatchEither_GetsNoAdviceToLowerIt() {
+		const uint hiss = 0x3719F326;
+		uint[] source = Enumerable.Range(0, 60).Select(i => hiss ^ 1u << i % 7).ToArray();
+		uint[] clip = Enumerable.Range(0, ClipSeconds).Select(i => hiss ^ 0x7E000000u ^ 1u << 20 + i % 5).ToArray();
+
+		var (detected, report, failures, hints) = Test(source, clip, _ => null);
+
+		Assert.False(detected);
+		Assert.Contains("Best audio match: 75.0% at offset 0.0s", report);
+		Assert.Contains("75.0%", Assert.Single(failures));
+		Assert.Empty(hints);
+	}
+
+	[Fact]
+	public void MatchThatRestsOnTooFewBits_SaysHowMany() {
+		uint[] source = { 7, 5, 6, 7, 7, 7, 7, 7, 7, 7 };
+
+		var (detected, report, failures, _) = Test(source, new uint[] { 5, 6, 7 }, _ => null);
+
+		Assert.False(detected);
+		Assert.Contains("Compared with chance: 100.0% of the way", report);
+		Assert.Contains("rests on 2.7 bits of the fingerprint — required: at least 5", report);
+		Assert.Contains("may be chance", Assert.Single(failures));
 	}
 }

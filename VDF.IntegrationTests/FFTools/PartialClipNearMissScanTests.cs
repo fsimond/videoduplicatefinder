@@ -158,6 +158,40 @@ public sealed class PartialClipNearMissScanTests : IDisposable {
 		Assert.Empty(engine.Duplicates);
 	}
 
+	/// <summary>Steady noise, which gives nearly the same fingerprint block every second.</summary>
+	static short[] Noise(int seed, double volume, short[]? over = null) {
+		var random = new Random(seed);
+		var samples = new short[SourceSeconds * SampleRate];
+		for (int i = 0; i < samples.Length; i++)
+			samples[i] = (short)((over?[i] ?? 0) * 0.5 + (random.NextDouble() * 2 - 1) * volume * short.MaxValue);
+		return samples;
+	}
+
+	/// <summary>
+	/// Two recordings of steady noise agree at more than 80%, however little they have to do with
+	/// each other. The clip of a noisy recording has to go to that recording all the same, not to
+	/// a longer one that is only noise.
+	/// </summary>
+	[SkippableTheory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void RecordingsOfNoise_AreNotFound_ButAClipOfANoisyRecordingIs(bool native) {
+		UseMode(native);
+		var noise = Add(MakeVideo("noise.mkv", Noise(1, 0.3), 0, SourceSeconds, "-c:a", "pcm_s16le"));
+		var otherNoise = Add(MakeVideo("other-noise.mkv", Noise(2, 0.3), 0, ClipSeconds - 4, "-c:a", "aac", "-b:a", "96k"));
+		float similarity = ScanEngine.SlidingWindowCompare(otherNoise.AudioFingerprint!, noise.AudioFingerprint!).similarity;
+		Assert.True(similarity >= 0.8f, $"similarity {similarity}"); // above the threshold: the case this is about
+		short[] noisy = Noise(3, 0.1, over: Melody(935));
+		var source = Add(MakeVideo("noisy.mkv", noisy, 0, SourceSeconds - 4, "-c:a", "pcm_s16le"));
+		var clip = Add(MakeVideo("noisy-clip.mp4", noisy, CutAt, ClipSeconds, "-c:a", "aac", "-b:a", "64k"));
+
+		var engine = NewEngine(native);
+		engine.Settings.PartialClipRequireVisualMatch = false; // the pictures are the same; the audio has to decide
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(new[] { clip.Path, source.Path }.Order(), engine.Duplicates.Select(d => d.Path).Order());
+	}
+
 	[SkippableFact]
 	public async Task PairTest_PassesForAnExcerptTheScanFinds() {
 		UseMode(native: false);

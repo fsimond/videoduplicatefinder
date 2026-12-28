@@ -2537,7 +2537,7 @@ namespace VDF.Core {
 			float simThreshold = (float)Settings.PartialClipSimilarityThreshold;
 			InitProgress(videos.Count - 1, T("Scan.Stage.PartialCompare"));
 
-			// Pairs just below the threshold may only be cut between two fingerprint blocks (#935).
+			// Pairs that are not convincing yet may only be cut between two fingerprint blocks (#935).
 			var nearMisses = new ConcurrentBag<(int sourceIdx, int clipIdx)>();
 			float nearMissThreshold = Math.Min(simThreshold, PartialClipNearMissSimilarity);
 
@@ -2551,10 +2551,10 @@ namespace VDF.Core {
 					return videos[j].AudioFingerprint!.Length < videos[i].AudioFingerprint!.Length;
 				},
 				tryMatchPair: (i, j) => {
-					var (sim, offsetSec) = SlidingWindowCompare(videos[j].AudioFingerprint!, videos[i].AudioFingerprint!, nearMissThreshold);
-					if (sim >= simThreshold)
-						return (sim, offsetSec);
-					if (sim >= nearMissThreshold)
+					var match = AudioClipMatch.Find(videos[j].AudioFingerprint!, videos[i].AudioFingerprint!, nearMissThreshold);
+					if (match.IsConvincing(simThreshold))
+						return (match.Similarity, match.OffsetSec);
+					if (match.IsWorthASecondLook(simThreshold))
 						nearMisses.Add((i, j));
 					return null;
 				});
@@ -2588,7 +2588,8 @@ namespace VDF.Core {
 		/// <summary>
 		/// Lowest audio similarity worth a second, sub-second look. An excerpt cut between two
 		/// one-second fingerprint blocks scores 70-80% instead of 90% and more, while unrelated audio
-		/// scores 55% on average and reached 70% in 2 of 8,352 measured pairs (#935).
+		/// scores 55% on average (#935). Short, steady or mostly silent audio gets this far by chance;
+		/// <see cref="AudioClipMatch"/> tells that apart.
 		/// </summary>
 		internal const float PartialClipNearMissSimilarity = 0.7f;
 
@@ -2597,8 +2598,9 @@ namespace VDF.Core {
 			File.Exists(entry.Path) ? ChromaprintEngine.ExtractShiftedFingerprints(entry.Path, false, ct) : null;
 
 		/// <summary>
-		/// Second chance for pairs that scored just below the threshold: reads each clip once more and
-		/// compares it at sub-second offsets against the source fingerprints already in the database (#935).
+		/// Second chance for pairs that scored just below the threshold or not clearly better than chance:
+		/// reads each clip once more and compares it at sub-second offsets against the source fingerprints
+		/// already in the database (#935).
 		/// Storing finer fingerprints for every file would cost several times the memory and a full audio
 		/// pass over the library, for the few pairs that need them. Changes nothing on the entries: a clip
 		/// that cannot be read now keeps the fingerprint it has.
@@ -2613,7 +2615,7 @@ namespace VDF.Core {
 			if (clips.Count == 0 || cancelationTokenSource.IsCancellationRequested)
 				return new();
 
-			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) just below the threshold, reading the audio of {clips.Count} clip(s) again to compare them at sub-second offsets...");
+			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) similar but not convincing, reading the audio of {clips.Count} clip(s) again to compare them at sub-second offsets...");
 			InitProgress(clips.Count, T("Scan.Stage.PartialNearMiss"));
 			// Reads whole files, so each drive gets the same limit as for the fingerprints themselves.
 			RunPerDrive(clips.ConvertAll(sources => videos[sources.Key]), "Near-miss clips", i => {
@@ -2632,9 +2634,9 @@ namespace VDF.Core {
 				}
 				if (shifted != null) {
 					foreach (int sourceIdx in sources) {
-						var (sim, offsetSec) = CompareShiftedFingerprints(shifted, videos[sourceIdx].AudioFingerprint!, simThreshold);
-						if (sim >= simThreshold)
-							found.Add((sourceIdx, sources.Key, sim, offsetSec));
+						var match = CompareShiftedFingerprints(shifted, videos[sourceIdx].AudioFingerprint!, simThreshold);
+						if (match.IsConvincing(simThreshold))
+							found.Add((sourceIdx, sources.Key, match.Similarity, match.OffsetSec));
 					}
 				}
 				IncrementProgress(Path.GetFileName(clip.Path));
@@ -2647,18 +2649,15 @@ namespace VDF.Core {
 		/// Best match of a clip's shifted fingerprints (<see cref="ChromaprintEngine.ExtractShiftedFingerprints"/>)
 		/// in a source. The offset is where the clip's own start lies in the source, never negative.
 		/// </summary>
-		internal static (float similarity, double offsetSec) CompareShiftedFingerprints(uint[][] shifted, uint[] source, float minSim = 0f) {
-			float bestSim = 0f;
-			double bestOffset = 0;
+		internal static AudioClipMatch CompareShiftedFingerprints(uint[][] shifted, uint[] source, float minSim = 0f) {
+			AudioClipMatch best = default;
 			for (int k = 0; k < shifted.Length; k++) {
 				if (shifted[k].Length < 2) continue;
-				var (sim, block) = SlidingWindowCompare(shifted[k], source, Math.Max(bestSim, minSim));
-				if (sim > bestSim) {
-					bestSim = sim;
-					bestOffset = Math.Max(0, block - (k + 1) / (double)ChromaprintEngine.SubSecondSteps);
-				}
+				var match = AudioClipMatch.Find(shifted[k], source, Math.Max(best.Similarity, minSim));
+				if (match.Similarity > best.Similarity)
+					best = match with { OffsetSec = Math.Max(0, match.OffsetSec - (k + 1) / (double)ChromaprintEngine.SubSecondSteps) };
 			}
-			return (bestSim, bestOffset);
+			return best;
 		}
 
 		/// <summary>

@@ -241,8 +241,8 @@ public class PartialClipNearMissTests : IDisposable {
 	[Fact]
 	public void OffsetIsNeverNegative() {
 		uint[] source = RandomBlocks(60);
-		var (sim, offset) = ScanEngine.CompareShiftedFingerprints(ShiftedByHalfASecond(source, 0), source);
-		Assert.True(sim > 0.9f);
-		Assert.Equal(0, offset);
+		var match = ScanEngine.CompareShiftedFingerprints(ShiftedByHalfASecond(source, 0), source);
+		Assert.True(match.Similarity > 0.9f);
+		Assert.Equal(0, match.OffsetSec);
 	}
 }

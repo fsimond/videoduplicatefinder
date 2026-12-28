@@ -160,7 +160,9 @@ namespace VDF.Core {
 		public double PartialClipMinRatio = 0.10;
 		/// <summary>
 		/// Minimum average Hamming similarity (0–1) for a sliding-window match to be
-		/// accepted as a partial clip.  Default 0.80.
+		/// accepted as a partial clip.  Default 0.80. A match also has to stand out from
+		/// what unrelated audio of its kind reaches by chance (<see cref="AudioClipMatch"/>);
+		/// below 0.80 that requirement loosens along with this one.
 		/// </summary>
 		public double PartialClipSimilarityThreshold = 0.80;
 		/// <summary>
