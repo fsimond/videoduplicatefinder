@@ -43,6 +43,8 @@ namespace VDF.GUI.ViewModels {
 		public Func<DuplicateItemVM, bool>? IsTombstone { get; init; }
 		/// <summary>Offline test, replaceable for tests. Defaults to <see cref="DuplicateItemVM.IsOffline"/>.</summary>
 		public Func<DuplicateItemVM, bool>? IsOffline { get; init; }
+		/// <summary>The files that the user marked as "not a match" with another file of their group.</summary>
+		public IReadOnlySet<DuplicateItemVM>? Marked { get; init; }
 		public GroupSummaryFormats Formats { get; init; } = GroupSummaryFormats.Default;
 		/// <summary>Words for the rows' screen reader text; the VM passes translations, tests use the defaults.</summary>
 		public RowSpeechWords SpeechWords { get; init; } = RowSpeechWords.Default;
@@ -149,8 +151,10 @@ namespace VDF.GUI.ViewModels {
 					HasGrayscaleMatches = hasGrayscale,
 					HasPHashMatches = hasPHash,
 				};
-				foreach (var row in rows)
+				foreach (var row in rows) {
 					row.Group = header;
+					row.IsMarked = request.Marked?.Contains(row.Item) == true;
+				}
 
 				if (request.PickBest != null && members.Count >= 2) {
 					var (best, tooltip) = request.PickBest(members);
@@ -195,7 +199,7 @@ namespace VDF.GUI.ViewModels {
 				flat.Add(header);
 				foreach (var row in header.Rows) {
 					row.AccessibleName = ResultsAccessibleText.DescribeItem(row.Item.ItemInfo, row.IsBest,
-						isTombstone(row.Item), isOffline(row.Item), request.SpeechWords, System.Globalization.CultureInfo.CurrentCulture);
+						isTombstone(row.Item), isOffline(row.Item), request.SpeechWords, System.Globalization.CultureInfo.CurrentCulture, row.IsMarked);
 					hasPartialClips |= row.Item.ItemInfo.Flags.HasFlag(Core.DuplicateFlags.PartialClip);
 					if (!header.IsCollapsed) {
 						flat.Add(row);

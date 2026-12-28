@@ -175,5 +175,51 @@ namespace VDF.Core.Utils {
 			}
 			return (joined, leftOvers.Count - joined);
 		}
+
+		/// <summary>
+		/// Of two files that differ, a third one can be a copy of only one. When it is this many times closer to one of
+		/// them, its match with the other one does not count: a new copy of A also resembles B, but does not bring it back.
+		/// </summary>
+		const float ClearlyCloser = 2;
+
+		/// <summary>
+		/// What there is to show of a group in which the user has marked files as "not a match": those that have a match
+		/// in it about which nothing was said yet. This can be nothing at all, or several groups.
+		/// <para>
+		/// The groups themselves are made as if there were no marks. Otherwise each mark would bring up the next best
+		/// matches of its files, and with many similar pictures it takes 13 scans instead of 2 to get through them.
+		/// </para>
+		/// </summary>
+		/// <param name="differ">Whether the user said that two files differ.</param>
+		public static List<int[]> GetUnmarked(int[] group, FileMatches[] matches, Func<int, int, bool> differ) {
+			var members = group.ToHashSet();
+			Dictionary<int, List<FileMatch>> unmarked = group.ToDictionary(file => file, file =>
+				matches.SelectMany(m => m.Of(file)).Where(match => members.Contains(match.Other) && !differ(file, match.Other)).Order().ToList());
+
+			bool IsCopyOfAnother(int file, int other, FileMatch match) => unmarked[file]
+				.Where(better => better.Flags.HasFlag(DuplicateFlags.AiMatched) == match.Flags.HasFlag(DuplicateFlags.AiMatched)) // else, they are measured in different ways
+				.TakeWhile(better => better.Difference * ClearlyCloser < match.Difference)
+				.Any(better => differ(better.Other, other));
+
+			var connected = group.ToDictionary(file => file, _ => new List<int>());
+			foreach (int file in group)
+				foreach (FileMatch match in unmarked[file])
+					if (!IsCopyOfAnother(file, match.Other, match) && !IsCopyOfAnother(match.Other, file, match)) {
+						connected[file].Add(match.Other);
+						connected[match.Other].Add(file);
+					}
+
+			var parts = new List<int[]>();
+			foreach (int first in group) {
+				if (!members.Remove(first))
+					continue; // in one of the parts already
+				var part = new List<int> { first };
+				for (int i = 0; i < part.Count; i++)
+					part.AddRange(connected[part[i]].Where(members.Remove));
+				if (part.Count > 1)
+					parts.Add(part.Order().ToArray());
+			}
+			return parts;
+		}
 	}
 }

@@ -51,6 +51,19 @@ namespace VDF.GUI.ViewModels {
 			set => this.RaiseAndSetIfChanged(ref _SelectedLogItem, value);
 		}
 		List<HashSet<string>> GroupBlacklist = new();
+		/// <summary>The file that <see cref="GroupBlacklist"/> was loaded from.</summary>
+		string? groupBlacklistFile;
+		/// <summary>
+		/// Loads the marks of the current database folder, if they are not the ones in memory. The folder can become
+		/// another one while the app runs, also because its drive is connected only then. Without this, the next mark
+		/// would replace all those that are saved there.
+		/// </summary>
+		void LoadGroupBlacklist() {
+			string file = BlacklistedGroupsFile;
+			if (file == groupBlacklistFile) return;
+			GroupBlacklist = BlacklistStore.Load(file, msg => Logger.Instance.Info(msg));
+			groupBlacklistFile = file;
+		}
 		// Serializes scan-result exports: automatic backups (after deletes, marks,
 		// thumbnail retrieval) can overlap a user-triggered export, and both write the
 		// same .tmp file next to the target.
@@ -406,7 +419,7 @@ namespace VDF.GUI.ViewModels {
 		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
 		public MainWindowVM() {
 			MigrateLegacyBlacklistLocation();
-			GroupBlacklist = BlacklistStore.Load(BlacklistedGroupsFile, msg => Logger.Instance.Info(msg));
+			LoadGroupBlacklist();
 			_FileType = TypeFilters[0];
 			Scanner.ScanAborted += Scanner_ScanAborted;
 			Scanner.ScanDone += Scanner_ScanDone;
@@ -844,9 +857,10 @@ namespace VDF.GUI.ViewModels {
 				.ToHashSet();
 			if (tombstoneGroups.Count == 0)
 				return;
+			var marked = FindMarkedInGroup();
 			int autoChecked = 0;
 			foreach (var d in Duplicates)
-				if (tombstoneGroups.Contains(d.ItemInfo.GroupId) && File.Exists(d.ItemInfo.Path)) {
+				if (tombstoneGroups.Contains(d.ItemInfo.GroupId) && !marked.Contains(d) && File.Exists(d.ItemInfo.Path)) {
 					d.Checked = true;
 					autoChecked++;
 				}
@@ -1176,6 +1190,7 @@ namespace VDF.GUI.ViewModels {
 					throw new JsonException("All scan result entries were corrupt");
 
 				// Apply not-a-match blacklist; saved results may pre-date marks made just before a crash.
+				LoadGroupBlacklist();
 				var importBlacklistedGids = ComputeBlacklistedGroupIds(
 					items.Select(i => (i.ItemInfo.GroupId, i.ItemInfo.Path)));
 				if (importBlacklistedGids.Count > 0) {
@@ -1780,6 +1795,8 @@ Non-Windows setup:
 			Scanner.Settings.BlackList.Clear();
 			foreach (var s in SettingsFile.Instance.Blacklists)
 				Scanner.Settings.BlackList.Add(s);
+			LoadGroupBlacklist();
+			Scanner.NotAMatch = new NotAMatchMarks(GroupBlacklist);
 
 			// Apply the FFmpeg engine statics as well — PrepareSearch does this at scan
 			// start, but thumbnail-only flows never reach PrepareSearch.
@@ -1828,9 +1845,10 @@ Non-Windows setup:
 				HashSet<string> blacklist = new HashSet<string>(PathComparer.ForCurrentPlatform);
 				foreach (DuplicateItemVM duplicateItem in Duplicates.Where(d => d.ItemInfo.GroupId == gid))
 					blacklist.Add(duplicateItem.ItemInfo.Path);
+				LoadGroupBlacklist();
 				GroupBlacklist.Add(blacklist);
 				try {
-					await BlacklistStore.SaveAsync(BlacklistedGroupsFile, GroupBlacklist);
+					await BlacklistStore.SaveAsync(groupBlacklistFile!, GroupBlacklist);
 				}
 				catch (Exception e) {
 					GroupBlacklist.Remove(blacklist);
@@ -1862,11 +1880,25 @@ Non-Windows setup:
 		HashSet<Guid> ComputeBlacklistedGroupIds(IEnumerable<(Guid GroupId, string Path)> items) =>
 			GroupBlacklistFilter.ComputeBlacklistedGroupIds(items, GroupBlacklist);
 
-		public ReactiveCommand<Unit, Unit> OpenBlacklistManagerCommand => ReactiveCommand.Create(() => {
-			var vm = new BlacklistManagerVM(GroupBlacklist,
-				() => BlacklistStore.SaveAsync(BlacklistedGroupsFile, GroupBlacklist));
-			new BlacklistManagerView(vm).Show();
-		});
+		/// <summary>
+		/// The files that the user marked as "not a match" with another file of their group. They are listed while
+		/// something else matches them, but at most one of them can be a copy of it, and only the user can tell
+		/// which. So no command that keeps one file of a group checks them.
+		/// </summary>
+		HashSet<DuplicateItemVM> FindMarkedInGroup() =>
+			new NotAMatchMarks(GroupBlacklist).FindMarked(Duplicates, d => d.ItemInfo.GroupId, d => d.ItemInfo.Path);
+
+		public ReactiveCommand<Unit, Unit> OpenBlacklistManagerCommand => ReactiveCommand.Create(() =>
+			new BlacklistManagerView(CreateBlacklistManager()).Show());
+
+		internal BlacklistManagerVM CreateBlacklistManager() {
+			LoadGroupBlacklist();
+			var (marks, file) = (GroupBlacklist, groupBlacklistFile!);
+			return new BlacklistManagerVM(marks, () => {
+				RebuildResultsList(); // some files may not be marked any more
+				return BlacklistStore.SaveAsync(file, marks);
+			});
+		}
 
 		public ReactiveCommand<Unit, Unit> ShowGroupInThumbnailComparerCommand => ReactiveCommand.Create(() => {
 			if (GetSelectedDuplicateItem() is not DuplicateItemVM data) return;
@@ -1915,7 +1947,7 @@ Non-Windows setup:
 			if (groupItems.Count < 2) return;
 
 			using var _ = BeginSelectionUndoBatch();
-			CheckAllButKeeper(groupItems, items => VDF.Core.Utils.QualityRanker.PickKeeper(items, ActiveQualityCriteria, d => d.ItemInfo.IsImage));
+			CheckAllButKeeper(groupItems, items => VDF.Core.Utils.QualityRanker.PickKeeper(items, ActiveQualityCriteria, d => d.ItemInfo.IsImage), FindMarkedInGroup());
 		}
 
 		/// <summary>
@@ -1983,9 +2015,12 @@ Non-Windows setup:
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
 			if (dlgResult != MessageBoxButtons.Yes) return;
 
-			// What stays of each group. Files that are not checked come first, because links lead to the first one.
+			// What stays of each group. Links lead to the first one, so files that are not checked come first. Those marked
+			// as "not a match" come after the others, because at most one of them is the same: rather the most similar one.
 			var deleting = new HashSet<DuplicateItemVM>(toDelete, ReferenceEqualityComparer<DuplicateItemVM>.Instance);
-			var staying = Duplicates.Where(d => !deleting.Contains(d)).OrderBy(d => d.Checked).ToLookup(d => d.ItemInfo.GroupId);
+			var marked = FindMarkedInGroup();
+			var staying = Duplicates.Where(d => !deleting.Contains(d)).OrderBy(d => d.Checked)
+				.ThenByDescending(d => marked.Contains(d) ? d.ItemInfo.Similarity : float.PositiveInfinity).ToLookup(d => d.ItemInfo.GroupId);
 			var keptPaths = toDelete.Select(d => d.ItemInfo.GroupId).Distinct().ToDictionary(id => id,
 				id => staying[id].Where(d => !d.WasDeletedBefore).Select(d => d.ItemInfo.Path).ToList());
 
@@ -2160,6 +2195,7 @@ Non-Windows setup:
 
 				// Drop groups that have only one item left (no longer duplicates)
 				DropSingletonGroups();
+				DropMarkedGroups();
 
 				RefreshGroupStats();
 				RefreshResultsView();
@@ -2185,6 +2221,16 @@ Non-Windows setup:
 
 			for (int i = Duplicates.Count - 1; i >= 0; i--)
 				if (singletonGroups.Contains(Duplicates[i].ItemInfo.GroupId))
+					Duplicates.RemoveAt(i);
+		}
+
+		/// <summary>Drops groups when all files that are left of them are marked as "not a match".</summary>
+		void DropMarkedGroups() {
+			var markedGroups = ComputeBlacklistedGroupIds(Duplicates.Select(d => (d.ItemInfo.GroupId, d.ItemInfo.Path)));
+			if (markedGroups.Count == 0) return;
+
+			for (int i = Duplicates.Count - 1; i >= 0; i--)
+				if (markedGroups.Contains(Duplicates[i].ItemInfo.GroupId))
 					Duplicates.RemoveAt(i);
 		}
 
@@ -2241,8 +2287,9 @@ Non-Windows setup:
 			if (GetSelectedDuplicateItem() is DuplicateItemVM keeper) {
 				using var _ = BeginSelectionUndoBatch();
 				keeper.Checked = false;
+				var marked = FindMarkedInGroup();
 				foreach (var item in Duplicates)
-					if (item.ItemInfo.GroupId == keeper.ItemInfo.GroupId && !ReferenceEquals(item, keeper))
+					if (item.ItemInfo.GroupId == keeper.ItemInfo.GroupId && !ReferenceEquals(item, keeper) && !marked.Contains(item))
 						item.Checked = true;
 			}
 			NavigateGroup(forward: true);

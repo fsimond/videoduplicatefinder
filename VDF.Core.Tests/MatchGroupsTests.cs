@@ -154,6 +154,46 @@ public class MatchGroupsTests {
 		Assert.Equal("0 1 2 3 | 4 5 | 6 7", Text(groups));
 	}
 
+	/// <summary>What is shown of a group when the user said that A and B differ.</summary>
+	/// <param name="files">A letter for each number.</param>
+	static string Unmarked(string files, params FileMatches[] matches) =>
+		string.Join(" | ", MatchGroups.GetUnmarked(Enumerable.Range(0, files.Length).ToArray(), matches, (x, y) => "AB".Contains(files[x]) && "AB".Contains(files[y]))
+			.Select(g => string.Concat(g.Select(file => files[file]).Order())));
+
+	[Theory]
+	[InlineData(.0f, .1f, "AN")]
+	[InlineData(.049f, .1f, "AN")]
+	[InlineData(.05f, .1f, "ABN")] // not close enough to tell whose copy it is
+	[InlineData(.1f, .1f, "ABN")]
+	[InlineData(.1f, .04f, "BN")]
+	public void NewFile_LeavesTheGroupOfTheOneThatItIsNotACopyOf(float differenceToA, float differenceToB, string expected) {
+		foreach (string files in new[] { "ABN", "ANB", "NAB" }) {
+			int a = files.IndexOf('A'), b = files.IndexOf('B'), n = files.IndexOf('N');
+
+			Assert.Equal(expected, Unmarked(files, Found(3, [(a, b, .02f), (a, n, differenceToA), (b, n, differenceToB)])));
+			// Also when only the comparison across a full second found one of the matches.
+			Assert.Equal(expected, Unmarked(files, Found(3, [(a, b, .02f), (a, n, differenceToA)]), Found(3, [(b, n, differenceToB)])));
+		}
+	}
+
+	[Fact]
+	public void MatchesOfTheAI_AreNotComparedWithTheOthers() {
+		var found = Found(3, [(0, 2, .01f)]);
+		found.Add(1, 2, .2f, DuplicateFlags.AiMatched);
+		Assert.Equal("ABN", Unmarked("ABN", found));
+
+		found = new FileMatches(3);
+		found.Add(0, 2, .01f, DuplicateFlags.AiMatched);
+		found.Add(1, 2, .2f, DuplicateFlags.AiMatched);
+		Assert.Equal("AN", Unmarked("ABN", found));
+	}
+
+	[Fact]
+	public void MarkedGroup_IsShownInParts_WhenTheNewFilesHaveNothingInCommon() {
+		Assert.Equal("", Unmarked("AB", Found(2, [(0, 1, .01f)])));
+		Assert.Equal("ACE | BD", Unmarked("ABCDE", Found(5, [(0, 1, .01f), (0, 2, .01f), (1, 3, .01f), (2, 4, .02f)])));
+	}
+
 	/// <summary>
 	/// 46,000 similar pictures took too much memory once (#901), and with every pair kept, 100,000 of them still would.
 	/// </summary>

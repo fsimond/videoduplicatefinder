@@ -59,21 +59,20 @@ namespace VDF.Core.Utils {
 		}
 
 		/// <summary>
-		/// Removes entries that contain at least one path no longer present on
-		/// disk. Such entries are dead weight: the missing path cannot be in a
-		/// future scan, so the entry's subset condition can never be satisfied.
-		/// Returns the number of entries removed. The caller is responsible for
-		/// persisting via <see cref="SaveAsync"/>.
+		/// Removes the paths that cannot be in a future scan from the entries. What an
+		/// entry says about its other files stays true, so it goes only when there are
+		/// fewer than two of them left. Returns the number of entries changed or removed.
+		/// The caller is responsible for persisting via <see cref="SaveAsync"/>.
 		/// </summary>
 		public static int PruneMissingFiles(List<HashSet<string>> groups, Func<string, bool>? exists = null) {
 			exists ??= File.Exists;
-			int before = groups.Count;
+			int pruned = 0;
 			groups.RemoveAll(entry => {
-				foreach (var p in entry)
-					if (!exists(p)) return true;
-				return false;
+				if (entry.RemoveWhere(p => !exists(p)) == 0) return false;
+				pruned++;
+				return entry.Count < 2;
 			});
-			return before - groups.Count;
+			return pruned;
 		}
 
 		internal static List<HashSet<string>> Parse(JsonElement root) {

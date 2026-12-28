@@ -139,33 +139,37 @@ namespace VDF.GUI.ViewModels {
 
 		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
+			var marked = FindMarkedInGroup();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsFull(first), (first, cluster) => {
 				cluster.Insert(0, first);
-				CheckAllButKeeper(cluster, c => c[0]);
+				CheckAllButKeeper(cluster, c => c[0], marked);
 			});
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalButSizeCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
+			var marked = FindMarkedInGroup();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Add(first);
-				CheckAllButKeeper(cluster, c => c.MinBy(s => s.ItemInfo.SizeLong)!);
+				CheckAllButKeeper(cluster, c => c.MinBy(s => s.ItemInfo.SizeLong)!, marked);
 			});
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckOldestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
+			var marked = FindMarkedInGroup();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Add(first);
-				CheckAllButKeeper(cluster, c => c.MaxBy(s => s.ShownDate)!);
+				CheckAllButKeeper(cluster, c => c.MaxBy(s => s.ShownDate)!, marked);
 			});
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckNewestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
+			var marked = FindMarkedInGroup();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Add(first);
-				CheckAllButKeeper(cluster, c => c.MinBy(s => s.ShownDate)!);
+				CheckAllButKeeper(cluster, c => c.MinBy(s => s.ShownDate)!, marked);
 			});
 		});
 
@@ -180,9 +184,10 @@ namespace VDF.GUI.ViewModels {
 
 			using var undoBatch = BeginSelectionUndoBatch();
 			var criteria = ActiveQualityCriteria.ToList();
+			var marked = FindMarkedInGroup();
 			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
 				cluster.Insert(0, first);
-				CheckAllButKeeper(cluster, c => VDF.Core.Utils.QualityRanker.PickKeeper(c, criteria, d => d.ItemInfo.IsImage));
+				CheckAllButKeeper(cluster, c => VDF.Core.Utils.QualityRanker.PickKeeper(c, criteria, d => d.ItemInfo.IsImage), marked);
 			});
 		});
 
@@ -190,11 +195,15 @@ namespace VDF.GUI.ViewModels {
 		/// Checks every file except the one to keep, which is a file that is on disk. Leaves the files alone when
 		/// none of those on disk can take the place of the others.
 		/// </summary>
-		internal static void CheckAllButKeeper(IList<DuplicateItemVM> items, Func<IList<DuplicateItemVM>, DuplicateItemVM> pick) {
+		/// <param name="marked">Files that are not checked (<see cref="FindMarkedInGroup"/>), but can be the one to keep.</param>
+		internal static void CheckAllButKeeper(IList<DuplicateItemVM> items, Func<IList<DuplicateItemVM>, DuplicateItemVM> pick, IReadOnlySet<DuplicateItemVM> marked) {
 			var keep = VDF.Core.Utils.QualityRanker.PickAvailable(items, d => d.ItemInfo, pick);
 			if (keep == null) return;
-			foreach (var item in items)
-				item.Checked = item.ItemInfo.Path != keep.ItemInfo.Path;
+			foreach (var item in items) {
+				bool isKept = item.ItemInfo.Path == keep.ItemInfo.Path;
+				if (isKept || !marked.Contains(item))
+					item.Checked = !isKept;
+			}
 		}
 
 		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.Create(() => {
@@ -416,12 +425,14 @@ namespace VDF.GUI.ViewModels {
 		internal void RunCustomSelection(CustomSelectionData data) {
 			var visibleItems = ScopedDuplicates().Where(x => x.IsVisibleInFilter).ToList();
 			var plan = ComputeCustomSelection(visibleItems, data);
+			var marked = FindMarkedInGroup();
 
 			using var undoBatch = BeginSelectionUndoBatch();
 			foreach (var keeper in plan.Keepers)
 				keeper.Checked = false;
 			foreach (var item in plan.ToCheck)
-				item.Checked = true;
+				if (!marked.Contains(item))
+					item.Checked = true;
 		}
 
 		/// <summary>

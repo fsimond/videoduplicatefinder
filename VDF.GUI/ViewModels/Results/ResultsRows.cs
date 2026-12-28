@@ -76,6 +76,8 @@ namespace VDF.GUI.ViewModels {
 		public bool IsBest { get; internal set; }
 		/// <summary>BEST badge tooltip: which quality criterion decided (#839).</summary>
 		public string? BestTooltip { get; internal set; }
+		/// <summary>The user marked it as "not a match" with another member of the group.</summary>
+		public bool IsMarked { get; internal set; }
 		/// <summary>
 		/// This member's HDR format beats at least one other member of the group — only
 		/// then does the HDR chip turn green. In uniform groups (all HDR10, or all SDR)

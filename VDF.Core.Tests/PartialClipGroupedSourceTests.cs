@@ -125,6 +125,30 @@ public class PartialClipGroupedSourceTests : IDisposable {
 		Assert.Equal(3, engine.Duplicates.Count);
 	}
 
+	/// <summary>
+	/// The user marked a clip and its source as "not a match". The clip must not come up with the next source that
+	/// it matches instead.
+	/// </summary>
+	[Fact]
+	public void MarkedClip_IsNotShown_AlsoNotWithAnotherSource() {
+		var other = Add("b", "longer.mp4", 40, [.. SourceFingerprint, .. SourceFingerprint[..10]]);
+		var source = Add("a", "source.mp4", 30, SourceFingerprint);
+		var clip = Add("a", "clip.mp4", 9, ClipFingerprint);
+		string[] Found(params string[][] marks) {
+			var engine = NewEngine();
+			engine.NotAMatch = new NotAMatchMarks(marks.Select(m => m.ToHashSet(PathComparer.ForCurrentPlatform)).ToList());
+			engine.ScanForPartialDuplicates();
+			Assert.True(engine.Duplicates.Select(d => d.GroupId).Distinct().Count() <= 1);
+			return engine.Duplicates.Select(d => Path.GetFileNameWithoutExtension(d.Path)).Order().ToArray();
+		}
+
+		Assert.Equal(["clip", "longer", "source"], Found());
+		Assert.Equal(["longer", "source"], Found([other.Path, clip.Path]));
+		Assert.Equal(["clip", "longer"], Found([other.Path, source.Path]));
+		Assert.Equal(["clip", "longer", "source"], Found([source.Path, clip.Path])); // both are parts of the longer one
+		Assert.Empty(Found([other.Path, clip.Path], [source.Path, other.Path])); // not a source without clips
+	}
+
 	/// <summary>Grouped videos act as sources only: two grouped copies of a clip stay where they are.</summary>
 	[Fact]
 	public void GroupedVideos_AreNotRegroupedAsClips() {
