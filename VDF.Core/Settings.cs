@@ -168,7 +168,8 @@ namespace VDF.Core {
 		/// <summary>
 		/// When true, partial clip matches must also pass a visual frame check at the
 		/// matched offset. Suppresses false positives from videos sharing the same audio
-		/// (e.g. TikToks reusing a song) but with different visual content.
+		/// (e.g. TikToks reusing a song) but with different visual content. Black bars do not
+		/// matter, and mirrored clips pass when <see cref="CompareHorizontallyFlipped"/> is on.
 		/// </summary>
 		public bool PartialClipRequireVisualMatch = true;
 		/// <summary>

@@ -14,10 +14,7 @@
 // */
 //
 
-using System.Diagnostics;
 using VDF.Core;
-using VDF.Core.FFTools;
-using VDF.Core.FFTools.DecodeWorker;
 using VDF.Core.Utils;
 using VDF.IntegrationTests.Fixtures;
 
@@ -26,36 +23,10 @@ namespace VDF.IntegrationTests.FFTools;
 /// <summary>Scans of real copies with black bars, whose edges are blurred and whose black is not quite black after encoding.</summary>
 [Collection("Ffmpeg")]
 public sealed class BlackBarsScanTests(FfmpegFixture fixture) : ScanTestBase(fixture) {
-	public enum Decoding { Process, Native, Worker }
-
-	Decoding _decoding;
-
-	void Use(Decoding decoding) {
-		Skip.If(!Fixture.FfmpegCliAvailable, Fixture.FfmpegNotFoundReason);
-		Skip.If(decoding != Decoding.Process && !Fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
-		if (decoding == Decoding.Worker) {
-			string? cli = DecodeWorkerTests.FindCli();
-			Skip.If(cli == null, "vdf-cli build not found next to the test project");
-			DecodeWorkerPool.ConfigureLauncher(cli);
-		}
-		_decoding = decoding;
-	}
-
 	Task<ScanEngine> ScanAll(Action<Settings>? configure = null) => Scan(s => {
 		s.ThumbnailCount = 3;
-		(s.UseNativeFfmpegBinding, s.IsolateNativeDecoding) = (_decoding != Decoding.Process, _decoding == Decoding.Worker);
 		configure?.Invoke(s);
 	});
-
-	void Ffmpeg(params string[] arguments) {
-		var psi = new ProcessStartInfo(FfmpegEngine.FFmpegPath) { RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-		foreach (string arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-y" }.Concat(arguments))
-			psi.ArgumentList.Add(arg);
-		using var process = Process.Start(psi)!;
-		string error = process.StandardError.ReadToEnd();
-		process.WaitForExit();
-		Assert.True(process.ExitCode == 0, error);
-	}
 
 	const string Wide = "scale=320:134,pad=320:180:0:23:black", Old = "scale=240:180,pad=320:180:40:0:black", Upright = "scale=100:180,pad=320:180:110:0:black";
 

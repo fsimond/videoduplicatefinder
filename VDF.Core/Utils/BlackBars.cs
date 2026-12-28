@@ -61,6 +61,8 @@ namespace VDF.Core.Utils {
 	sealed class PictureInBars {
 		/// <summary>How many of the 128 bits per frame can differ when two pictures look alike. In unrelated ones, about half do.</summary>
 		const int MostDifferentBits = 34;
+		/// <summary>The same for two pictures of a video up to half a second apart. Few of them differ more, but two of three unrelated ones do.</summary>
+		const int MostDifferentBitsMomentsApart = 60;
 
 		readonly byte[]?[] frames;
 		internal readonly PictureArea Area;
@@ -83,7 +85,15 @@ namespace VDF.Core.Utils {
 		/// different videos in no time. And it keeps them apart where comparing pixels does not: when most of
 		/// both frames is bars, or when the pictures are so dark or so bright that few pixels are compared.
 		/// </summary>
-		internal static bool LookAlike(PictureInBars a, bool flipped, PictureInBars b) {
+		internal static bool LookAlike(PictureInBars a, bool flipped, PictureInBars b) =>
+			CountDifferentBits(a, flipped, b) <= MostDifferentBits;
+
+		/// <summary>Whether two pictures have so much in common that they may show the same scene at slightly different moments.</summary>
+		internal static bool MayBeMomentsApart(PictureInBars a, bool flipped, PictureInBars b) =>
+			CountDifferentBits(a, flipped, b) <= MostDifferentBitsMomentsApart;
+
+		/// <summary>How many of the 128 bits per frame differ on average.</summary>
+		static float CountDifferentBits(PictureInBars a, bool flipped, PictureInBars b) {
 			Sketch[] sketchesA = flipped ? a.flippedSketches ??= a.MakeSketches(flipped: true) : a.sketches;
 			int differentBits = 0, compared = 0;
 			for (int j = 0; j < sketchesA.Length; j++) {
@@ -93,7 +103,7 @@ namespace VDF.Core.Utils {
 				differentBits += BitOperations.PopCount(x.PHash ^ y.PHash) + BitOperations.PopCount(x.Blocks ^ y.Blocks);
 				compared++;
 			}
-			return compared > 0 && differentBits <= MostDifferentBits * compared;
+			return compared == 0 ? float.MaxValue : (float)differentBits / compared;
 		}
 
 		Sketch[] MakeSketches(bool flipped) => Array.ConvertAll(frames, frame => {

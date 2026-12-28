@@ -2517,15 +2517,19 @@ namespace VDF.Core {
 			// Optional visual gate: drop pairs that match audio but differ visually at the
 			// matched offset (e.g. videos sharing a backing track but otherwise unrelated).
 			// Uses pHash when Settings.UsePHashing is on, else 32x32 grayscale percentage diff.
+			var mirrored = new ConcurrentDictionary<(FileEntry source, FileEntry clip), bool>();
 			var assignments = Settings.PartialClipRequireVisualMatch
 				? AssignAndVerifyPartialClips(videos, matches,
 					(source, clip, offsetSec) => {
-						bool pass = VerifyPartialClipVisually(source, clip, offsetSec, out float visualSim);
-						return (pass, visualSim);
+						ClipCheck check = VerifyPartialClipVisually(source, clip, offsetSec, Settings.CompareHorizontallyFlipped);
+						if (check.Flipped)
+							mirrored[(source, clip)] = true;
+						return (check.Pass, check.Similarity);
 					})
 				: AssignPartialClipGroups(matches);
 
-			EmitPartialClipAssignments(videos, assignments, existingGroups, DuplicateFlags.PartialClip,
+			EmitPartialClipAssignments(videos, assignments, existingGroups,
+				(source, clip) => mirrored.ContainsKey((source, clip)) ? DuplicateFlags.PartialClip | DuplicateFlags.Flipped : DuplicateFlags.PartialClip,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
 					$"[Partial] {Path.GetFileName(clip.Path)} in {Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec:0.###}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)"));
 
@@ -2710,7 +2714,7 @@ namespace VDF.Core {
 		/// <summary>
 		/// Adds the verified clip→source assignments to <see cref="Duplicates"/>: one
 		/// shared group per source (added once, difference 0) plus each clip flagged
-		/// with <paramref name="clipFlags"/> and its matched offset. A source an earlier pass
+		/// with <paramref name="getClipFlags"/> and its matched offset. A source an earlier pass
 		/// already grouped (<paramref name="existingGroups"/>) is not added again; its clips
 		/// join that group.
 		/// </summary>
@@ -2718,7 +2722,7 @@ namespace VDF.Core {
 			List<FileEntry> videos,
 			List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> assignments,
 			IReadOnlyDictionary<int, Guid> existingGroups,
-			DuplicateFlags clipFlags,
+			Func<FileEntry, FileEntry, DuplicateFlags> getClipFlags,
 			Action<FileEntry, FileEntry, float, double> logMatch) {
 			var addedSources = new HashSet<int>();
 			foreach (var (si, ci, sim, offsetSec, assignedGroupId) in assignments) {
@@ -2734,7 +2738,7 @@ namespace VDF.Core {
 				else if (addedSources.Add(si))
 					Duplicates.Add(new DuplicateItem(source, 0f, groupId, DuplicateFlags.None));
 
-				Duplicates.Add(new DuplicateItem(clip, 1f - sim, groupId, clipFlags) {
+				Duplicates.Add(new DuplicateItem(clip, 1f - sim, groupId, getClipFlags(source, clip)) {
 					PartialClipOffset = TimeSpan.FromSeconds(offsetSec)
 				});
 			}
@@ -2866,36 +2870,55 @@ namespace VDF.Core {
 			return times;
 		}
 
+		/// <summary>What the visual check of a partial-clip match found.</summary>
+		/// <param name="Similarity">Of the frames, from 0 to 1.</param>
+		/// <param name="WithoutBars">Only the pictures inside the black bars were compared, as the frames do not match.</param>
+		/// <param name="Flipped">The clip is mirrored.</param>
+		/// <param name="MayBeMomentsApart">Whether the frames may show the same scene at slightly different moments.</param>
+		internal readonly record struct ClipCheck(bool Pass, float Similarity, bool WithoutBars = false, bool Flipped = false, bool MayBeMomentsApart = false);
+
 		/// <summary>
 		/// On-demand visual check for a partial-clip candidate. Decodes 1-3 frames from the
-		/// clip and the source at the matched audio offset and compares them. Returns true
-		/// when the average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>;
-		/// false when no frame pair could be decoded, since nothing confirmed the match. Uses
+		/// clip and the source at the matched audio offset and compares them. If they only
+		/// resemble each other, the source is also read a little earlier and later. Passes when the
+		/// average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>, but not
+		/// when no frame pair could be decoded, since nothing confirmed the match. Uses
 		/// pHash when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
 		/// Files whose decoding is blocked never get here (see <see cref="RunPartialClipVisualGate"/>).
 		/// </summary>
-		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, double offsetSec, out float visualSim) {
-			visualSim = 0f;
+		internal ClipCheck VerifyPartialClipVisually(FileEntry source, FileEntry clip, double offsetSec, bool compareFlipped) {
 			double sourceSec = (source.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 			double clipSec = (clip.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
-			if (sourceSec <= 0 || clipSec <= 0) return true;
+			if (sourceSec <= 0 || clipSec <= 0) return new(Pass: true, Similarity: 0f);
 
 			List<double> clipTimes = PartialClipVisualSampleTimes(sourceSec, clipSec, clip.AudioFingerprint?.Length ?? 0, offsetSec);
 			// No video overlaps the stretch the audio matched: there is nothing that could
 			// confirm the match, so it is not confirmed. This used to fall through to "audio
 			// alone decides" and passed pairs whose frames were never looked at (#908).
-			if (clipTimes.Count == 0) return false;
+			if (clipTimes.Count == 0) return default;
 
-			bool useP = Settings.UsePHashing;
-			double threshold = Settings.PartialClipVisualThreshold;
+			byte[]?[] clipFrames = Decode(clip, clipTimes);
+			ClipCheck check = Look(shift: 0, mustLookAlike: false);
+			if (check.Pass || !check.MayBeMomentsApart)
+				return check;
 
-			// Collect the usable sample times first so each file is decoded in a single
-			// batched session instead of one decoder open per frame.
-			var srcSampleTimes = clipTimes.Select(t => offsetSec + t).ToList();
-			var clipSampleTimes = clipTimes;
+			// The sound gives most offsets in whole seconds, so these frames can be half a second apart, which is
+			// too much where the picture moves. Two more looks leave a sixth of a second. Offsets between two
+			// seconds (RecheckNearMisses) are off by about an eighth at most. The pictures must look alike this
+			// time, or other videos would have three chances to pass by their brightness.
+			double step = offsetSec == Math.Floor(offsetSec) ? 1 / 3d : 1 / 8d;
+			foreach (double shift in (ReadOnlySpan<double>)[-step, step]) {
+				ClipCheck shifted = Look(shift, mustLookAlike: true);
+				if (shifted.Pass)
+					return shifted;
+			}
+			return check;
 
-			byte[]?[] srcFrames = Decode(source, srcSampleTimes), clipFrames = Decode(clip, clipSampleTimes);
-			return ScorePartialClipFrames(srcFrames, clipFrames, useP, threshold, out visualSim);
+			ClipCheck Look(double shift, bool mustLookAlike) {
+				List<double> sourceTimes = clipTimes.ConvertAll(t => Math.Clamp(offsetSec + t + shift, 0, sourceSec - 0.1));
+				return ComparePartialClipFrames(Decode(source, sourceTimes), clipFrames,
+					Settings.UsePHashing, Settings.PartialClipVisualThreshold, compareFlipped, mustLookAlike);
+			}
 
 			// Breadcrumbs around each decode: if the decoder takes the process down (#863),
 			// the next scan quarantines the file that was in flight instead of dying on it
@@ -2917,33 +2940,66 @@ namespace VDF.Core {
 		/// When no pair could be compared at all, the match is not confirmed: this used to return
 		/// true ("audio alone decides"), so a pair whose frames all failed to decode was reported
 		/// as visually confirmed. Same rule as an audio match with no video to compare (#908).
+		/// Black bars are treated as in <see cref="CheckIfDuplicateClassic"/>: files that do not match
+		/// as they are can match by the pictures inside, and bars that both have do not count.
 		/// </summary>
-		internal static bool ScorePartialClipFrames(byte[]?[] srcFrames, byte[]?[] clipFrames, bool usePHash, double threshold, out float visualSim) {
-			visualSim = 0f;
-			int comparisons = 0;
-			float simSum = 0f;
-			for (int i = 0; i < Math.Min(srcFrames.Length, clipFrames.Length); i++) {
-				byte[]? srcFrame = srcFrames[i];
-				byte[]? clipFrame = clipFrames[i];
-				if (srcFrame == null || clipFrame == null) continue;
+		/// <param name="compareFlipped">Whether a mirrored clip passes too, if its pictures also have the shapes of the source.</param>
+		/// <param name="mustLookAlike">Whether the pictures of any other clip need these shapes as well.</param>
+		internal static ClipCheck ComparePartialClipFrames(byte[]?[] srcFrames, byte[]?[] clipFrames, bool usePHash, double threshold, bool compareFlipped, bool mustLookAlike) {
+			PictureInBars source = new(srcFrames), clip = new(clipFrames);
+			ClipCheck check = default;
+			if (!mustLookAlike || PictureInBars.LookAlike(clip, flipped: false, source))
+				check = Compare(clipFrames, flipped: false);
+			if (compareFlipped && PictureInBars.LookAlike(clip, flipped: true, source)) {
+				ClipCheck mirrored = Compare(Array.ConvertAll(clipFrames, frame => frame == null ? null : GrayBytesUtils.FlipGrayScale(frame)), flipped: true);
+				// The better match counts, as in TryCheckDuplicate.
+				if (mirrored.Pass && (!check.Pass || mirrored.Similarity > check.Similarity))
+					return mirrored;
+			}
+			return check.Pass ? check : check with {
+				MayBeMomentsApart = PictureInBars.MayBeMomentsApart(clip, flipped: false, source) || compareFlipped && PictureInBars.MayBeMomentsApart(clip, flipped: true, source)
+			};
 
-				float pairSim;
-				if (usePHash) {
-					ulong hSrc = pHash.PerceptualHash.ComputePHashFromGray32x32(srcFrame);
-					ulong hClip = pHash.PerceptualHash.ComputePHashFromGray32x32(clipFrame);
-					pHash.PHashCompare.IsDuplicateByPercent(hSrc, hClip, out pairSim, threshold, strict: true);
+			ClipCheck Compare(byte[]?[] frames, bool flipped) {
+				float similarity = GetSimilarity(frames, srcFrames, uncounted: 0);
+				if (!source.HasBars && !clip.HasBars)
+					return new(similarity >= threshold, similarity, Flipped: flipped);
+
+				var bars = new BarsOfPair(clip, flipped, source);
+				if (similarity >= threshold && bars.ComparesFrames) {
+					int uncounted = bars.GetUncounted(ignoreBlackPixels: false);
+					if (uncounted > 0)
+						similarity = GetSimilarity(frames, srcFrames, uncounted);
+					if (similarity >= threshold)
+						return new(true, similarity, Flipped: flipped);
 				}
-				else {
-					float diff = GrayBytesUtils.PercentageDifference(srcFrame, clipFrame);
-					pairSim = 1f - diff;
-				}
-				simSum += pairSim;
-				comparisons++;
+				if (!bars.ComparesPictures)
+					return new(false, similarity);
+				var (clipPictures, srcPictures) = BlackBars.CutOff(frames, bars.AreaA, srcFrames, bars.AreaB);
+				similarity = GetSimilarity(clipPictures, srcPictures, uncounted: 0);
+				return new(similarity >= threshold, similarity, WithoutBars: true, flipped);
 			}
 
-			if (comparisons == 0) return false;
-			visualSim = simSum / comparisons;
-			return visualSim >= threshold;
+			float GetSimilarity(byte[]?[] a, byte[]?[] b, int uncounted) {
+				float sum = 0f;
+				int pairs = 0;
+				for (int i = 0; i < Math.Min(a.Length, b.Length); i++) {
+					if (a[i] is not { } frameA || b[i] is not { } frameB)
+						continue;
+					if (usePHash) {
+						pHash.PHashCompare.IsDuplicateByPercent(pHash.PerceptualHash.ComputePHashFromGray32x32(frameA),
+							pHash.PerceptualHash.ComputePHashFromGray32x32(frameB), out float pairSimilarity, threshold, strict: true);
+						sum += pairSimilarity;
+					}
+					else {
+						var difference = new FrameDifference(uncounted);
+						difference.Add(frameA, frameB, ignoreBlackPixels: false, ignoreWhitePixels: false);
+						sum += 1f - difference.Value;
+					}
+					pairs++;
+				}
+				return pairs == 0 ? 0f : sum / pairs;
+			}
 		}
 
 		/// <summary>

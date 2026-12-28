@@ -15,11 +15,9 @@
 //
 
 using System.Buffers.Binary;
-using System.Diagnostics;
 using VDF.Core;
 using VDF.Core.AI;
 using VDF.Core.FFTools;
-using VDF.Core.FFTools.DecodeWorker;
 using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 using VDF.IntegrationTests.Fixtures;
@@ -33,39 +31,13 @@ namespace VDF.IntegrationTests.FFTools;
 /// </summary>
 [Collection("Ffmpeg")]
 public sealed class DamagedVideoTests(FfmpegFixture fixture) : ScanTestBase(fixture) {
-	public enum Decoding { Process, Native, Worker }
-
 	const EntryFlags None = 0;
 	const EntryFlags Failed = EntryFlags.SamplingFailed | EntryFlags.ThumbnailError;
 
-	Decoding _decoding;
-
-	void Use(Decoding decoding) {
-		Skip.If(!Fixture.FfmpegCliAvailable, Fixture.FfmpegNotFoundReason);
-		Skip.If(decoding != Decoding.Process && !Fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
-		if (decoding == Decoding.Worker) {
-			string? cli = DecodeWorkerTests.FindCli();
-			Skip.If(cli == null, "vdf-cli build not found next to the test project");
-			DecodeWorkerPool.ConfigureLauncher(cli);
-		}
-		_decoding = decoding;
-	}
-
 	Task<ScanEngine> ScanBy(int frames, Action<Settings>? configure = null) => Scan(s => {
 		s.ThumbnailCount = frames;
-		(s.UseNativeFfmpegBinding, s.IsolateNativeDecoding) = (_decoding != Decoding.Process, _decoding == Decoding.Worker);
 		configure?.Invoke(s);
 	});
-
-	void Ffmpeg(params string[] arguments) {
-		var psi = new ProcessStartInfo(FfmpegEngine.FFmpegPath) { RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-		foreach (string arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-y" }.Concat(arguments))
-			psi.ArgumentList.Add(arg);
-		using var process = Process.Start(psi)!;
-		string error = process.StandardError.ReadToEnd();
-		process.WaitForExit();
-		Assert.True(process.ExitCode == 0, error);
-	}
 
 	string PathOf(string name) => Path.Combine(Videos, name);
 
@@ -92,7 +64,7 @@ public sealed class DamagedVideoTests(FfmpegFixture fixture) : ScanTestBase(fixt
 	/// </summary>
 	string MakeWithHole() {
 		byte[] file = File.ReadAllBytes(PathOf("good.mp4"));
-		if (_decoding == Decoding.Process) {
+		if (UsedDecoding == Decoding.Process) {
 			Span<byte> index = file.AsSpan(file.AsSpan().IndexOf("stco"u8) + 8); // of the picture, the first track
 			int parts = BinaryPrimitives.ReadInt32BigEndian(index);
 			for (int i = (int)(parts * 0.38); i < parts * 0.7; i++)
