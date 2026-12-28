@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "Comparar volteado horizontalmente",
 	"Settings.Row.Flip.Desc": "Detecta resubidas en espejo; las coincidencias se marcan como volteadas en los resultados. Coste: aproximadamente duplica el trabajo de comparación.",
 	"Settings.Row.IgnoreBW.Title": "Ignorar píxeles negros / blancos",
-	"Settings.Row.IgnoreBW.Desc": "Las copias con bandas o bordes coinciden con sus originales limpios, salvo que las bandas o los bordes ocupen gran parte de la imagen. En casos raros puede causar falsos positivos. Algo más lento.",
+	"Settings.Row.IgnoreBW.Desc": "Las copias con bordes coinciden con sus originales limpios, salvo que los bordes ocupen gran parte de la imagen. En casos raros puede causar falsos positivos. Algo más lento. No hace falta para encontrar copias con bandas negras.",
 	"Settings.Row.IgnoreBW.Black": "negros",
 	"Settings.Row.IgnoreBW.White": "blancos",
 	"Settings.Row.Thumbnails.Title": "Fotogramas muestreados por vídeo",

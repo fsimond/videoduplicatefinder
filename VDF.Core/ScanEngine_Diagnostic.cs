@@ -135,6 +135,10 @@ namespace VDF.Core {
 						sb.AppendLine($"{labels[i]}: WARNING — this file was manually excluded in a previous session and is skipped by scans.");
 						scanInclusionIssues.Add($"File {labels[i]} was manually excluded from scans. Clean or clear the database to undo this.");
 					}
+					if (dbEntry.Flags.Has(EntryFlags.TooDark) && dbEntry.IsImage) {
+						sb.AppendLine($"{labels[i]}: WARNING — a previous scan marked this image as too dark, and scans skip it since then.");
+						scanInclusionIssues.Add($"File {labels[i]} was marked as too dark by a previous scan. Clear its cached hashes in the database viewer and rescan.");
+					}
 					if (SkipsFailedSampling(dbEntry, Settings.AlwaysRetryFailedSampling)) {
 						sb.AppendLine($"{labels[i]}: WARNING — thumbnail sampling failed for this file in a previous scan and retry is disabled ('Always retry failed sampling').");
 						scanInclusionIssues.Add($"File {labels[i]} previously failed sampling and is skipped. Enable 'Always retry failed sampling' and rescan.");
@@ -236,6 +240,8 @@ namespace VDF.Core {
 				a.compareNextSecond = b.compareNextSecond = null;
 				return sb.ToString();
 			}
+			a.FindBars();
+			b.FindBars();
 
 			// ── Duration gate (videos only) ─────────────────────────────────
 			bool durationPassed = true;
@@ -296,13 +302,15 @@ namespace VDF.Core {
 
 			bool isDuplicate = CheckIfDuplicate(a, null, null, b, out float difference);
 			float similarity = 1f - difference;
+			BarsOfPair? bars = a.compareHasBars || b.compareHasBars ? new(a.comparePicture!, flipped: false, b.comparePicture!) : null;
+			int uncounted = bars?.GetUncounted(Settings.IgnoreBlackPixels) ?? 0;
 
 			// Only the frames both files have are compared.
 			List<int> frames = Enumerable.Range(0, a.compareGray!.Length).Where(j => a.compareGray[j] != null && b.compareGray![j] != null).ToList();
 			int requiredFrames = FileEntry.RequiredFrames(a.compareGray.Length);
 			void AppendMissingFrame(int j) =>
 				sb.AppendLine($"Frame {j + 1}: not compared, {(a.compareGray[j] != null ? "B" : b.compareGray![j] != null ? "A" : "neither file")} cannot be read there");
-			FrameDifference allFrames = default;
+			FrameDifference allFrames = new(uncounted);
 			foreach (int j in frames)
 				allFrames.Add(a.compareGray[j]!, b.compareGray![j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels);
 			float graySimilarity = 1f - allFrames.Value;
@@ -319,7 +327,7 @@ namespace VDF.Core {
 						AppendMissingFrame(j);
 						continue;
 					}
-					FrameDifference frame = default;
+					FrameDifference frame = new(uncounted);
 					frame.Add(a.compareGray[j]!, b.compareGray![j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels);
 					sb.AppendLine($"Frame {j + 1}: {(float.IsNaN(frame.Value) ? "nothing to compare, every pixel is ignored" : FormatSimilarity(1f - frame.Value))}");
 				}
@@ -356,6 +364,37 @@ namespace VDF.Core {
 
 			sb.AppendLine($"Similarity: {FormatSimilarity(similarity)} — required: at least {Settings.Percent.ToString("0.#", inv)}%");
 
+			// Black bars, same as CheckIfDuplicateClassic
+			if (bars is not { } pair)
+				sb.AppendLine("Black bars: none in either file");
+			else {
+				string Describe(PictureArea area) {
+					(float Size, string Side)[] sides = [(area.Top, "above"), (GrayBytesUtils.Side - area.Bottom, "below"), (area.Left, "left"), (GrayBytesUtils.Side - area.Right, "right")];
+					return area == PictureArea.Whole ? "none" :
+						string.Join(", ", sides.Where(s => s.Size > 0f).Select(s => $"{(s.Size / GrayBytesUtils.Side * 100f).ToString("0", inv)}% {s.Side}"));
+				}
+				sb.AppendLine($"Black bars: A: {Describe(pair.AreaA)}; B: {Describe(pair.AreaB)}");
+				if (!pair.LookAlike)
+					sb.AppendLine("The pictures inside the bars have little in common, so they are not compared any further.");
+				else if (pair.ComparesPictures) {
+					var (picturesA, picturesB) = BlackBars.CutOff(a.compareGray, pair.AreaA, b.compareGray!, pair.AreaB);
+					FrameDifference allPictures = default;
+					foreach (int j in frames)
+						allPictures.Add(picturesA[j]!, picturesB[j]!, Settings.IgnoreBlackPixels, Settings.IgnoreWhitePixels);
+					float pictureSimilarity = 1f - allPictures.Value;
+					if (usePHash) {
+						ulong?[] hashesA = ComputePHashesFromGray(picturesA)!, hashesB = ComputePHashesFromGray(picturesB)!;
+						pictureSimilarity = frames.Average(j => {
+							pHash.PHashCompare.IsDuplicateByPercent(hashesA[j]!.Value, hashesB[j]!.Value, out float frameSimilarity);
+							return frameSimilarity;
+						});
+					}
+					sb.AppendLine($"Similarity of the pictures without the bars: {FormatSimilarity(pictureSimilarity)}");
+					if (!(similarity >= pictureSimilarity))
+						similarity = pictureSimilarity;
+				}
+			}
+
 			// Flipped comparison, same as TryCheckDuplicate
 			bool flipped = false;
 			if (Settings.CompareHorizontallyFlipped) {
@@ -390,6 +429,10 @@ namespace VDF.Core {
 			else if (frames.Count < requiredFrames) {
 				sb.AppendLine($"FAIL — only {frames.Count} of {positions.Count} sampled frames can be read in both files, at least {requiredFrames} are needed.");
 				failures.Add("Too few of the sampled frames can be read in both files. They may be damaged or incomplete.");
+			}
+			else if (bars is { ComparesFrames: false }) {
+				sb.AppendLine("FAIL — with their black bars, the frames are nearly black. Such frames look alike in all videos, so only the pictures inside the bars count here.");
+				failures.Add("The pictures inside the black bars have little in common.");
 			}
 			else {
 				sb.AppendLine("FAIL — the similarity is below the configured minimum.");

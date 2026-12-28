@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "좌우 반전 비교",
 	"Settings.Row.Flip.Desc": "좌우 반전된 재업로드를 찾아내며, 결과에서 반전됨으로 표시됩니다. 비용: 비교 작업이 약 두 배가 됩니다.",
 	"Settings.Row.IgnoreBW.Title": "검은색 / 흰색 픽셀 무시",
-	"Settings.Row.IgnoreBW.Desc": "레터박스나 테두리가 있는 사본이 원본과 일치하게 됩니다. 단, 레터박스나 테두리가 화면의 큰 부분을 차지하면 일치하지 않을 수 있습니다. 드물게 오탐이 발생할 수 있습니다. 약간 느려집니다.",
+	"Settings.Row.IgnoreBW.Desc": "테두리가 있는 사본이 원본과 일치하게 됩니다. 단, 테두리가 화면의 큰 부분을 차지하면 일치하지 않을 수 있습니다. 드물게 오탐이 발생할 수 있습니다. 약간 느려집니다. 검은 띠(레터박스)가 있는 사본을 찾는 데는 필요하지 않습니다.",
 	"Settings.Row.IgnoreBW.Black": "검정",
 	"Settings.Row.IgnoreBW.White": "흰색",
 	"Settings.Row.Thumbnails.Title": "동영상당 샘플 프레임 수",

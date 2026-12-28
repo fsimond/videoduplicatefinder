@@ -1279,7 +1279,7 @@ namespace VDF.Core.FFTools {
 				return false;
 
 			var gaps = new List<double>();
-			int readable = 0, dark = 0;
+			var readable = new List<byte[]>();
 			foreach (double position in GetPositionKeys(videoFile, positions, maxSamplingDurationSeconds)) {
 				if (!videoFile.grayBytes.TryGetValue(position, out byte[]? gray))
 					continue; // given up, too many others failed
@@ -1287,14 +1287,12 @@ namespace VDF.Core.FFTools {
 					gaps.Add(position);
 					continue;
 				}
-				readable++;
-				if (!GrayBytesUtils.VerifyGrayScaleValues(gray))
-					dark++;
+				readable.Add(gray);
 			}
 			string WhereItFails() => $"'{videoFile.Path}' cannot be read at {gaps.Count} of {positions.Count} sampled moments " +
 				$"({string.Join(", ", gaps.Distinct().Select(g => TimeSpan.FromSeconds(g).ToString(@"hh\:mm\:ss")))}), so it may be damaged or incomplete.";
 
-			if (readable < FileEntry.RequiredFrames(positions.Count)) {
+			if (readable.Count < FileEntry.RequiredFrames(positions.Count)) {
 				if (!samplesGray) {
 					// Read in an earlier scan that sampled other positions as well.
 					Logger.Instance.Warn($"{WhereItFails()} It is left out of this scan.");
@@ -1307,7 +1305,7 @@ namespace VDF.Core.FFTools {
 				videoFile.MarkSamplingFailed(timedOut);
 				return false;
 			}
-			if (samplesGray && dark == readable) {
+			if (samplesGray && BlackBars.AreTooDark(readable)) {
 				videoFile.Flags.Set(EntryFlags.TooDark);
 				Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
 				return false;

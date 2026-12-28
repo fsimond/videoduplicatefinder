@@ -780,7 +780,7 @@
 	"Settings.Row.Flip.Title": "Horizontal gespiegelt vergleichen",
 	"Settings.Row.Flip.Desc": "Findet gespiegelte Re-Uploads; Treffer werden in den Ergebnissen als gespiegelt markiert. Kosten: etwa doppelter Vergleichsaufwand.",
 	"Settings.Row.IgnoreBW.Title": "Schwarze / weiße Pixel ignorieren",
-	"Settings.Row.IgnoreBW.Desc": "Kopien mit Balken oder Rändern finden ihre randlosen Originale, sofern Balken oder Ränder nicht einen großen Teil des Bildes einnehmen. In seltenen Fällen kann das Fehltreffer verursachen. Etwas langsamer.",
+	"Settings.Row.IgnoreBW.Desc": "Kopien mit Rändern finden ihre randlosen Originale, sofern die Ränder nicht einen großen Teil des Bildes einnehmen. In seltenen Fällen kann das Fehltreffer verursachen. Etwas langsamer. Für Kopien mit schwarzen Balken nicht nötig.",
 	"Settings.Row.IgnoreBW.Black": "schwarz",
 	"Settings.Row.IgnoreBW.White": "weiß",
 	"Settings.Row.Thumbnails.Title": "Abgetastete Frames pro Video",

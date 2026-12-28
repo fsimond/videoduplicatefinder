@@ -106,6 +106,22 @@ public class FrameDifferenceTests {
 		Assert.Equal((1024 * 10 + 24 * 100) / 1048f / 256, video.Value, 5);
 	}
 
+	/// <summary>Bars that both files have are equal in any two videos. They can be left out by their number.</summary>
+	[Fact]
+	public void UncountedPixels_DoNotMakePicturesMoreAlike() {
+		FrameDifference frames = default, pictures = new(uncounted: 512), nothing = new(uncounted: Pixels);
+		for (int frame = 0; frame < 2; frame++) {
+			frames.Add(Picture(100, first: 512), Picture(110, first: 512), false, false);
+			pictures.Add(Picture(100, first: 512), Picture(110, first: 512), false, false);
+			nothing.Add(Picture(0), Picture(0), false, false);
+		}
+
+		Assert.Equal(5f / 256, frames.Value, 5);
+		Assert.Equal(10f / 256, pictures.Value, 5);
+		Assert.Equal(10f / 256 * 2 / 3, pictures.LowestWith(framesLeft: 1), 5);
+		Assert.True(float.IsNaN(nothing.Value));
+	}
+
 	/// <summary>The comparison stops early when even equal frames could not bring the difference down enough.</summary>
 	[Fact]
 	public void LowestWith_IsReachedByEqualFramesOnly() {
