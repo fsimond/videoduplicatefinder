@@ -96,6 +96,18 @@ public class GroupBlacklistFilterTests {
 	}
 
 	[Fact]
+	public void EveryPairInSomeEntry_GroupIsBlacklisted() {
+		// {a,b,c} was marked, then {a,d}, {b,d} and {c,d} came up one by one.
+		var items = new[] { Item(G1, "a"), Item(G1, "b"), Item(G1, "c"), Item(G1, "d") };
+		var blacklist = new List<HashSet<string>> { new() { "a", "b", "c" }, new() { "a", "d" }, new() { "b", "d" } };
+		Assert.Empty(GroupBlacklistFilter.ComputeBlacklistedGroupIds(items, blacklist));
+
+		blacklist.Add(new() { "d", "c" });
+
+		Assert.Equal([G1], GroupBlacklistFilter.ComputeBlacklistedGroupIds(items, blacklist));
+	}
+
+	[Fact]
 	public void SharedPath_DoesNotLeakAcrossGroups() {
 		// Two groups happen to share path "a" but are otherwise distinct. Only G1
 		// is fully covered by the blacklist; G2 has an unblacklisted path "z".

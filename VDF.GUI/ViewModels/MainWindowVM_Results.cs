@@ -137,6 +137,7 @@ namespace VDF.GUI.ViewModels {
 			AlreadyDeleted = App.Lang["DupList.AlreadyDeleted"],
 			Offline = App.Lang["DupList.Offline"],
 			Incomplete = App.Lang["DupList.Incomplete"],
+			NotAMatch = App.Lang["DupList.NotAMatch"],
 			AiMatched = App.Lang["A11y.Row.AiMatched"],
 			Checked = App.Lang["Comparer.CheckedTag"],
 			LanguagesLine = App.Lang["Results.Details.LanguagesLine"],
@@ -161,6 +162,7 @@ namespace VDF.GUI.ViewModels {
 				CollapsedGroups = collapsedResultsGroups,
 				ExpandedDetails = expandedResultsDetails,
 				PickBest = members => PickBest(members, ActiveQualityCriteria),
+				Marked = FindMarkedInGroup(),
 				Formats = BuildGroupSummaryFormats(),
 				SpeechWords = BuildRowSpeechWords(),
 			});

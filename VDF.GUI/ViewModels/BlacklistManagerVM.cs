@@ -82,7 +82,10 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		async Task PruneMissingAsync() {
-			int removed = BlacklistStore.PruneMissingFiles(_liveList);
+			var drives = new DriveCheck();
+			// With these, files are compared also after they were deleted.
+			bool deletedFilesMatch = SettingsFile.Instance.IncludeNonExistingFiles || SettingsFile.Instance.RememberDeletedContent;
+			int removed = BlacklistStore.PruneMissingFiles(_liveList, path => deletedFilesMatch || drives.Look(path) != DriveCheck.State.Deleted);
 			RebuildEntries();
 			StatusMessage = removed > 0
 				? string.Format(App.Lang["BlacklistManager.PruneResult"], removed)

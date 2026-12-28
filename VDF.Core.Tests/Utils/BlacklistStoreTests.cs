@@ -130,7 +130,7 @@ public class BlacklistStoreTests : IDisposable {
 	}
 
 	[Fact]
-	public void PruneMissingFiles_DropsEntriesWithAnyMissingPath() {
+	public void PruneMissingFiles_DropsEntriesWithFewerThanTwoFilesLeft() {
 		var existing = new HashSet<string> { "/a", "/b" };
 		var groups = new List<HashSet<string>> {
 			new() { "/a", "/b" },        // both exist -> keep
@@ -143,6 +143,17 @@ public class BlacklistStoreTests : IDisposable {
 		Assert.Equal(2, removed);
 		Assert.Single(groups);
 		Assert.True(groups[0].SetEquals(new[] { "/a", "/b" }));
+	}
+
+	[Fact]
+	public void PruneMissingFiles_KeepsWhatIsSaidAboutTheOtherFiles() {
+		var existing = new HashSet<string> { "/a", "/b", "/c" };
+		var groups = new List<HashSet<string>> { new() { "/a", "/missing", "/b" }, new() { "/c", "/a" } };
+
+		Assert.Equal(1, BlacklistStore.PruneMissingFiles(groups, existing.Contains));
+
+		Assert.Equal(2, groups.Count);
+		Assert.True(groups[0].SetEquals(["/a", "/b"]));
 	}
 
 	[Fact]

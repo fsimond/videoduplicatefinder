@@ -36,6 +36,8 @@ namespace VDF.Core {
 	public sealed partial class ScanEngine {
 		public HashSet<DuplicateItem> Duplicates { get; set; } = new HashSet<DuplicateItem>();
 		public Settings Settings { get; set; } = new Settings();
+		/// <summary>What the user marked as "not a match", so that the results leave it out.</summary>
+		public NotAMatchMarks? NotAMatch { get; set; }
 		public event EventHandler<ScanProgressSnapshot>? Progress {
 			add => progress.Progress += value;
 			remove => progress.Progress -= value;
@@ -1668,6 +1670,22 @@ namespace VDF.Core {
 			List<int[]> found = groups.ToList();
 			Logger.Instance.Info($"Grouping: {found.Count:N0} group(s) of {found.Sum(g => g.Length):N0} file(s). {joined:N0} of them match only a part of their group, {missing:N0} more match a file but fit into no group.");
 
+			IReadOnlyList<int>[]? marksOf = NotAMatch is { } marks ? Array.ConvertAll(files, file => marks.Of(file.Path)) : null;
+			if (marksOf != null) {
+				int hidden = 0, leftOut = 0;
+				found = found.SelectMany(group => {
+					var seen = new HashSet<int>();
+					if (!group.Any(file => marksOf[file].Any(mark => !seen.Add(mark))))
+						return [group]; // no two files are in the same mark
+					List<int[]> shown = MatchGroups.GetUnmarked(group, [matches, acrossFullSecond], Differ);
+					if (shown.Count == 0) hidden++;
+					else leftOut += group.Length - shown.Sum(g => g.Length);
+					return shown;
+				}).ToList();
+				if (hidden + leftOut > 0)
+					Logger.Instance.Info($"Marked as 'not a match': {hidden:N0} group(s) are not shown, and {leftOut:N0} file(s) of other groups.");
+			}
+
 			if (found.Count == 0)
 				return;
 
@@ -1681,11 +1699,15 @@ namespace VDF.Core {
 
 			int ReadableFrames(int file) => files[file].compareGray!.Count(gray => gray != null);
 
+			bool Differ(int a, int b) => marksOf != null && a != b && NotAMatchMarks.HaveCommon(marksOf[a], marksOf[b]);
+
 			// The lower number first, like in the comparison.
 			bool AreAlike(int a, int b) => IsDuplicateForGrouping(files[Math.Min(a, b)], files[Math.Max(a, b)]);
 
-			// The better one of the two comparisons, null when both say that the files differ.
+			// The better one of the two comparisons, null when both or the user say that the files differ.
 			FileMatch? GetMatch(int file, int other) {
+				if (Differ(file, other))
+					return null;
 				FileEntry a = files[Math.Min(file, other)], b = files[Math.Max(file, other)];
 				var flipped = Settings.CompareHorizontallyFlipped ? GetGroupingFlip(a) : default;
 				bool isMatch = TryCheckDuplicate(a, b, flipped.Gray, flipped.PHashes, out float difference, out DuplicateFlags flags);
@@ -2716,7 +2738,8 @@ namespace VDF.Core {
 		/// shared group per source (added once, difference 0) plus each clip flagged
 		/// with <paramref name="getClipFlags"/> and its matched offset. A source an earlier pass
 		/// already grouped (<paramref name="existingGroups"/>) is not added again; its clips
-		/// join that group.
+		/// join that group. Pairs that the user marked as "not a match" are left out only here:
+		/// before the assignment, the clip would come up with its next source instead.
 		/// </summary>
 		void EmitPartialClipAssignments(
 			List<FileEntry> videos,
@@ -2725,9 +2748,14 @@ namespace VDF.Core {
 			Func<FileEntry, FileEntry, DuplicateFlags> getClipFlags,
 			Action<FileEntry, FileEntry, float, double> logMatch) {
 			var addedSources = new HashSet<int>();
+			int hidden = 0;
 			foreach (var (si, ci, sim, offsetSec, assignedGroupId) in assignments) {
 				FileEntry source = videos[si];
 				FileEntry clip = videos[ci];
+				if (NotAMatch?.Differ(source.Path, clip.Path) == true) {
+					hidden++;
+					continue;
+				}
 
 				if (Settings.ExtendedFFToolsLogging)
 					logMatch(source, clip, sim, offsetSec);
@@ -2742,6 +2770,8 @@ namespace VDF.Core {
 					PartialClipOffset = TimeSpan.FromSeconds(offsetSec)
 				});
 			}
+			if (hidden > 0)
+				Logger.Instance.Info($"Marked as 'not a match': {hidden:N0} clip(s) are not shown.");
 		}
 
 		/// <summary>

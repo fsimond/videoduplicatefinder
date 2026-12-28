@@ -957,6 +957,15 @@
                                FontSize="10" FontWeight="Bold"
                                Foreground="{DynamicResource VdfWarnBrush}" />
                   </Border>
+                  <Border IsVisible="{Binding IsMarked}"
+                          Background="{DynamicResource VdfMutedSoftBrush}"
+                          BorderBrush="{DynamicResource VdfMutedBorderBrush}" BorderThickness="1"
+                          CornerRadius="3" Padding="5,0" VerticalAlignment="Center"
+                          ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[DupList.NotAMatchTooltip]}">
+                    <TextBlock Text="{Binding Source={x:Static local:App.Lang}, Path=[DupList.NotAMatch]}"
+                               FontSize="10" FontWeight="Bold"
+                               Opacity="{DynamicResource VdfTextMutedOpacity}" />
+                  </Border>
                   <Border IsVisible="{Binding Item.IsTombstone}"
                           Background="{DynamicResource VdfTombBrush}"
                           CornerRadius="3" Padding="5,0" VerticalAlignment="Center"

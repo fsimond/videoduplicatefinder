@@ -29,6 +29,7 @@ namespace VDF.GUI.ViewModels {
 		public string AlreadyDeleted { get; init; } = "already deleted";
 		public string Offline { get; init; } = "offline";
 		public string Incomplete { get; init; } = "incomplete";
+		public string NotAMatch { get; init; } = "not a match";
 		public string AiMatched { get; init; } = "AI match";
 		public string Checked { get; init; } = "checked";
 		/// <summary>Details panel line for the audio track languages; also spoken.</summary>
@@ -48,7 +49,7 @@ namespace VDF.GUI.ViewModels {
 	public static class ResultsAccessibleText {
 
 		public static string DescribeItem(DuplicateItem info, bool isBest, bool isTombstone, bool isOffline,
-			RowSpeechWords words, CultureInfo culture) {
+			RowSpeechWords words, CultureInfo culture, bool isMarked = false) {
 			var parts = new List<string> {
 				Path.GetFileName(info.Path),
 				Data.ResultsBadgeRules.FormatSimilarity(info.Similarity, culture),
@@ -61,6 +62,7 @@ namespace VDF.GUI.ViewModels {
 			if (isBest) parts.Add(words.Best);
 			if (info.IsAiMatched) parts.Add(words.AiMatched);
 			if (info.IsIncomplete) parts.Add(words.Incomplete);
+			if (isMarked) parts.Add(words.NotAMatch);
 			if (isTombstone) parts.Add(words.AlreadyDeleted);
 			if (isOffline) parts.Add(words.Offline);
 			string? folder = Path.GetDirectoryName(info.Path);
