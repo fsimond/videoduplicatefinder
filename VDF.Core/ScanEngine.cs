@@ -1527,18 +1527,15 @@ namespace VDF.Core {
 			new(ReferenceEqualityComparer.Instance);
 
 		/// <summary>
-		/// The pair verdict the group-membership checks use: a duplicate in the normal orientation
-		/// or, with "compare horizontally flipped" on, with <paramref name="a"/> mirrored, the same
-		/// two orientations the pair search tries. Checking the normal orientation only kept a
-		/// mirrored copy out of a group whose representative is the original, and the daisy-chain
-		/// validation then split the original away from its mirrored copies.
+		/// Whether two files may be in the same group: they match in one of the two orientations that the
+		/// pair search tries, <paramref name="a"/> being the one to mirror, or across a full second.
 		/// Copies that are damaged in different places can have too little in common to be compared.
 		/// That does not speak against a group in which both of them match another file.
 		/// </summary>
 		internal bool IsDuplicateForGrouping(FileEntry a, FileEntry b) {
-			if (CheckIfDuplicate(a, null, null, b, out _) || ShareTooFewFrames(a, b))
+			if (CheckIfDuplicate(a, null, null, b, out _) || ShareTooFewFrames(a, b) || CheckAcrossFullSecond(a, b, out _, out _))
 				return true;
-			if (!Settings.CompareHorizontallyFlipped || a.compareGray == null)
+			if (!Settings.CompareHorizontallyFlipped)
 				return false;
 			var flipped = GetGroupingFlip(a);
 			return CheckIfDuplicate(a, flipped.Gray, flipped.PHashes, b, out _);
@@ -1551,15 +1548,6 @@ namespace VDF.Core {
 				if (grayA[j] != null && grayB[j] != null)
 					shared++;
 			return shared < FileEntry.RequiredFrames(grayA.Length);
-		}
-
-		/// <summary>
-		/// The one that can be read at more of the sampled moments, <paramref name="a"/> on a tie. It represents
-		/// their group: a damaged file can match two different videos, for example by the same opening titles.
-		/// </summary>
-		static FileEntry MoreComplete(FileEntry a, FileEntry b) {
-			static int ReadableFrames(FileEntry entry) => entry.compareGray!.Count(gray => gray != null);
-			return ReadableFrames(b) > ReadableFrames(a) ? b : a;
 		}
 
 		(byte[]?[] Gray, ulong?[]? PHashes) GetGroupingFlip(FileEntry entry) => groupingFlips.GetOrAdd(entry, e => {
@@ -1624,109 +1612,90 @@ namespace VDF.Core {
 		/// <summary>
 		/// Second pass of <see cref="ScanForDuplicates"/>: compares every video that ends just before
 		/// a full second with those that count as that length, at the same moments
-		/// (<see cref="CheckAcrossFullSecond"/>). It runs when the groups of the regular comparison
-		/// are final and only adds to them: a match joins the groups of both videos when at least
-		/// half of the pairs between them match. Mixed into the regular comparison, these matches
-		/// would pull a video out of one group into another and could leave its old partner alone.
-		/// For a video that is in no group yet, only the pairs sampled at the same moments count:
-		/// the others can differ even between copies, and would keep it out of the results.
+		/// (<see cref="CheckAcrossFullSecond"/>).
 		/// </summary>
-		void AddPairsAcrossFullSecond(List<FileEntry> videos) {
+		void FindMatchesAcrossFullSecond(List<FileEntry> videos, FileMatches matches) {
 			List<FileEntry> candidates = videos.Where(e => e.compareNextSecond != null).ToList();
 			if (candidates.Count == 0)
 				return;
 			ILookup<TimeSpan, FileEntry> videosByLength = videos.ToLookup(e => e.mediaInfo!.Duration);
-			Dictionary<string, DuplicateItem> items = Duplicates.ToDictionary(d => d.Path);
-			var groups = new Dictionary<FileEntry, List<FileEntry>>(ReferenceEqualityComparer.Instance);
-			foreach (var group in videos.Where(e => items.ContainsKey(e.Path)).GroupBy(e => items[e.Path].GroupId)) {
-				List<FileEntry> members = group.ToList();
-				foreach (FileEntry member in members)
-					groups[member] = members;
-			}
 
 			InitProgress(candidates.Count, T("Scan.Stage.ComparingDuplicates"));
-			var matches = new ConcurrentBag<(FileEntry Shorter, FileEntry Longer, float Difference, DuplicateFlags Flags)>();
-			try {
-				Parallel.ForEach(candidates, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = MatchingParallelDegree }, shorter => {
-					if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
-						return; // canceled while paused — the parallel loop's token ends the iteration
-					groups.TryGetValue(shorter, out List<FileEntry>? group);
-					// The best match in each group will do. Thousands of similar clips, as cameras
-					// record them, would otherwise add up to millions of matches.
-					var best = new Dictionary<object, (FileEntry Shorter, FileEntry Longer, float Difference, DuplicateFlags Flags)>(ReferenceEqualityComparer.Instance);
-					foreach (FileEntry longer in videosByLength[shorter.compareNextSecond!.mediaInfo!.Duration]) {
-						List<FileEntry>? otherGroup = groups.GetValueOrDefault(longer);
-						if ((group == null || group != otherGroup) &&
-							shorter.SamplingMode == longer.SamplingMode &&
-							LengthsMatchAcrossFullSecond(shorter.mediaInfo!, longer.mediaInfo!, Settings) &&
-							PassesFolderMatchGate(shorter, longer) &&
-							CheckAcrossFullSecond(shorter, longer, out float difference, out DuplicateFlags flags) &&
-							(!best.TryGetValue(otherGroup ?? (object)longer, out var match) || difference < match.Difference))
-							best[otherGroup ?? (object)longer] = (shorter, longer, difference, flags);
-					}
-					foreach (var match in best.Values)
-						matches.Add(match);
-					IncrementProgress(shorter.Path);
-				});
-			}
-			catch (OperationCanceledException) {
-				return; // the caller sees the canceled token and aborts
-			}
+			Parallel.ForEach(candidates, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = MatchingParallelDegree }, shorter => {
+				if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
+					return; // canceled while paused — the parallel loop's token ends the iteration
+				foreach (FileEntry longer in videosByLength[shorter.compareNextSecond!.mediaInfo!.Duration])
+					if (shorter.SamplingMode == longer.SamplingMode &&
+						LengthsMatchAcrossFullSecond(shorter.mediaInfo!, longer.mediaInfo!, Settings) &&
+						PassesFolderMatchGate(shorter, longer) &&
+						CheckAcrossFullSecond(shorter, longer, out float difference, out DuplicateFlags flags))
+						matches.Add(shorter.compareIndex, longer.compareIndex, difference, flags);
+				IncrementProgress(shorter.Path);
+			});
+		}
 
-			// Best matches first; the paths settle ties, so that the same files give the same groups.
-			int countBefore = Duplicates.Count, groupsJoined = 0;
-			var rejected = new HashSet<(List<FileEntry>, List<FileEntry>)>();
-			foreach (var (shorter, longer, difference, flags) in matches
-				.OrderBy(m => m.Difference)
-				.ThenBy(m => m.Shorter.Path, StringComparer.Ordinal)
-				.ThenBy(m => m.Longer.Path, StringComparer.Ordinal)) {
-				List<FileEntry> group = groups.GetValueOrDefault(shorter) ?? [shorter];
-				List<FileEntry> otherGroup = groups.GetValueOrDefault(longer) ?? [longer];
-				if (group == otherGroup || rejected.Contains((group, otherGroup)))
-					continue;
-				if (!BelongTogether(group, otherGroup)) {
-					rejected.Add((group, otherGroup));
-					continue;
-				}
+		/// <summary>
+		/// Turns the matches of a comparison into <see cref="Duplicates"/>. The same files give the same
+		/// groups and similarities, whatever the order in which the matches were found.
+		/// </summary>
+		/// <param name="files">By <see cref="FileEntry.compareIndex"/>, the numbers that the matches use.</param>
+		/// <param name="acrossFullSecond">
+		/// Those of <see cref="FindMatchesAcrossFullSecond"/>. Not all videos of a group have such samples, so half
+		/// of the pairs are enough here to join two groups. They come second, so that they do not pull a video
+		/// out of the group of its regular matches.
+		/// </param>
+		void GroupMatches(FileEntry[] files, FileMatches matches, FileMatches acrossFullSecond) {
+			var groups = new MatchGroups(files.Length, AreAlike);
+			groups.Join(matches.InOrder(), requiredShare: 1);
+			groups.Join(acrossFullSecond.InOrder(), requiredShare: 0.5);
+			// A damaged file can match two different videos, for example by the same opening titles. It must not connect them.
+			var (joined, missing) = groups.AddLeftOvers([matches, acrossFullSecond], (file, group) => {
+				List<int> asComplete = group.Where(other => ReadableFrames(other) >= ReadableFrames(file)).ToList();
+				return asComplete.Count == 0 || asComplete.Exists(other => AreAlike(file, other));
+			});
+			List<int[]> found = groups.ToList();
+			Logger.Instance.Info($"Grouping: {found.Count:N0} group(s) of {found.Sum(g => g.Length):N0} file(s). {joined:N0} of them match only a part of their group, {missing:N0} more match a file but fit into no group.");
 
-				if (group.Count > 1 && otherGroup.Count > 1)
-					groupsJoined++;
-				bool shorterIsNew = !items.ContainsKey(shorter.Path), longerIsNew = !items.ContainsKey(longer.Path);
-				Guid groupId = !shorterIsNew ? items[shorter.Path].GroupId : !longerIsNew ? items[longer.Path].GroupId : Guid.NewGuid();
-				if (shorterIsNew)
-					Add(shorter, longerIsNew ? DuplicateFlags.None : flags);
-				if (longerIsNew)
-					Add(longer, flags);
-				group.AddRange(otherGroup);
-				foreach (FileEntry member in group) {
-					items[member.Path].GroupId = groupId;
-					groups[member] = group;
-				}
+			if (found.Count == 0)
+				return;
 
-				void Add(FileEntry entry, DuplicateFlags itemFlags) {
-					var item = new DuplicateItem(entry, difference, groupId, itemFlags);
-					items.Add(entry.Path, item);
-					Duplicates.Add(item);
-				}
+			InitProgress(found.Count, T("Scan.Stage.ValidatingGroups"));
+			var items = new List<DuplicateItem>[found.Count];
+			Parallel.For(0, found.Count, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = MatchingParallelDegree }, i => {
+				items[i] = CreateItems(found[i]);
+				IncrementProgress(items[i][0].Path);
+			});
+			Duplicates = items.SelectMany(i => i).ToHashSet();
+
+			int ReadableFrames(int file) => files[file].compareGray!.Count(gray => gray != null);
+
+			// The lower number first, like in the comparison.
+			bool AreAlike(int a, int b) => IsDuplicateForGrouping(files[Math.Min(a, b)], files[Math.Max(a, b)]);
+
+			// The better one of the two comparisons, null when both say that the files differ.
+			FileMatch? GetMatch(int file, int other) {
+				FileEntry a = files[Math.Min(file, other)], b = files[Math.Max(file, other)];
+				var flipped = Settings.CompareHorizontallyFlipped ? GetGroupingFlip(a) : default;
+				bool isMatch = TryCheckDuplicate(a, b, flipped.Gray, flipped.PHashes, out float difference, out DuplicateFlags flags);
+				if (CheckAcrossFullSecond(a, b, out float alignedDifference, out DuplicateFlags alignedFlags) && (!isMatch || alignedDifference < difference))
+					return new FileMatch(other, alignedDifference, alignedFlags);
+				return isMatch ? new FileMatch(other, difference, flags) : null;
 			}
 
-			if (matches.Count > 0)
-				Logger.Instance.Info($"Videos on both sides of a full second: added {Duplicates.Count - countBefore} file(s) to the results, joined {groupsJoined} pair(s) of groups");
-
-			// Of groups with hundreds of files, some are enough to tell.
-			bool BelongTogether(List<FileEntry> group, List<FileEntry> otherGroup) {
-				bool addsOneVideo = group.Count == 1 || otherGroup.Count == 1;
-				int pairs = 0, matching = 0;
-				foreach (FileEntry a in group.Take(50)) {
-					foreach (FileEntry b in otherGroup.Take(50)) {
-						if (CheckAcrossFullSecond(a, b, out _, out _) || IsDuplicateForGrouping(a, b))
-							matching++;
-						else if (addsOneVideo && GetGrayBytesIndex(a, 1f) != GetGrayBytesIndex(b, 1f) && !TryAlignAcrossFullSecond(a, b, out _, out _))
-							continue;
-						pairs++;
-					}
-				}
-				return matching * 2 >= pairs;
+			// The similarity of a file is the one to the main file of its group, the most complete one that has the
+			// most in common with the others. So 100% for all of them means that they are all the same. A file
+			// that does not match the main file shows its best match, like the main file itself.
+			List<DuplicateItem> CreateItems(int[] group) {
+				IReadOnlyList<int> some = MatchGroups.Sample(group);
+				int main = some.Select(file => (File: file, Matches: some.Select(other => GetMatch(file, other)).OfType<FileMatch>().ToList()))
+					.OrderByDescending(f => ReadableFrames(f.File)).ThenByDescending(f => f.Matches.Count).ThenBy(f => f.Matches.Sum(m => m.Difference))
+					.First().File;
+				var groupId = Guid.NewGuid();
+				return group.Select(file => {
+					FileMatch? match = file == main ? null : GetMatch(file, main);
+					match ??= group.Where(other => other != file).Select(other => GetMatch(file, other)).Min();
+					return new DuplicateItem(files[file], match?.Difference ?? 1f, groupId, file == main ? DuplicateFlags.None : match?.Flags ?? DuplicateFlags.None);
+				}).ToList();
 			}
 		}
 
@@ -1971,6 +1940,29 @@ namespace VDF.Core {
 		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference, out bool aiMatched) =>
 			CheckIfDuplicate(entry, overrideGray, overridePHashes, compItem, out difference, out aiMatched, out _);
 
+		/// <summary>The pair verdict in the normal and, if set, the mirrored orientation. The better match counts.</summary>
+		bool TryCheckDuplicate(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong?[]? flippedPHashes, out float difference, out DuplicateFlags flags) {
+			flags = DuplicateFlags.None;
+			difference = 0;
+			bool isDuplicate = CheckIfDuplicate(entry, null, null, compItem, out difference, out bool aiMatched, out DuplicateFlags algorithms);
+			if (isDuplicate)
+				flags |= algorithms;
+			if (aiMatched)
+				flags |= DuplicateFlags.AiMatched;
+			if (Settings.CompareHorizontallyFlipped &&
+				CheckIfDuplicate(entry, flippedGrayBytes, flippedPHashes, compItem, out float flippedDifference, out _, out DuplicateFlags flippedAlgorithms)) {
+				if (!isDuplicate || flippedDifference < difference) {
+					// The flipped pass is classic-only, so a better flipped match
+					// supersedes an AI-only verdict (and its flag) with a classic one —
+					// and carries its own orientation's algorithm flags (#842).
+					flags = DuplicateFlags.Flipped | flippedAlgorithms;
+					isDuplicate = true;
+					difference = flippedDifference;
+				}
+			}
+			return isDuplicate;
+		}
+
 		/// <summary>
 		/// The pair verdict: the classic gray-bytes/pHash check, unioned with the AI
 		/// embedding pass when <see cref="Settings.UseAiMatching"/> is on — a pair the
@@ -2151,15 +2143,6 @@ namespace VDF.Core {
 
 		internal void ScanForDuplicates() {
 			groupingFlips.Clear();
-			Dictionary<string, DuplicateItem>? duplicateDict = new();
-			// Maps GroupId -> representative FileEntry for that group.
-			// Used to prevent merging groups whose representatives aren't similar.
-			Dictionary<Guid, FileEntry> groupRepresentatives = new();
-			// Maps GroupId -> its members, so merging two groups relabels only the
-			// absorbed group's items instead of scanning every duplicate found so far
-			// while holding the lock.
-			Dictionary<Guid, List<DuplicateItem>> groupMembers = new();
-			int mergesBlocked = 0;
 			missingPHashFiles.Clear();
 
 			//Exclude existing database entries which not met current scan settings
@@ -2188,11 +2171,8 @@ namespace VDF.Core {
 				}
 				List<FileEntry> validated = new(ScanList.Count);
 				foreach (FileEntry entry in ScanList) {
-					if (TryBuildCompareSnapshot(entry, usePHashing)) {
-						// compareIndex preserves list ordering so symmetric comparisons can be skipped.
-						entry.compareIndex = validated.Count;
+					if (TryBuildCompareSnapshot(entry, usePHashing))
 						validated.Add(entry);
-					}
 					else
 						droppedSnapshots++;
 				}
@@ -2203,6 +2183,11 @@ namespace VDF.Core {
 				// drop the store so the sidecar's memory is reclaimable after the phase.
 				unionEmbeddingStore = null;
 			}
+			// Files are numbered by their paths: the order of the database varies, and the same files are to give
+			// the same results. They are still compared in the order in which they lie in memory, which is faster.
+			FileEntry[] filesByPath = ScanList.OrderBy(entry => entry.Path, StringComparer.Ordinal).ToArray();
+			for (int i = 0; i < filesByPath.Length; i++)
+				filesByPath[i].compareIndex = i;
 			if (droppedSnapshots > 0)
 				Logger.Instance.Warn($"Excluded {droppedSnapshots} file(s) with incomplete cached scan data (missing or wrong-sized gray bytes for the current thumbnail positions). Rescan to repopulate.");
 
@@ -2249,92 +2234,8 @@ namespace VDF.Core {
 			else if (videoEntries.Select(e => e.SamplingMode).Distinct().Skip(1).Any())
 				Logger.Instance.Info("Cached video samples from different decode modes are compared separately. Rescan available files to use one mode.");
 
-			void MergeDuplicate(FileEntry entry, FileEntry compItem, float difference, DuplicateFlags flags) {
-				lock (duplicateDict) {
-					bool foundBase = duplicateDict.TryGetValue(entry.Path, out DuplicateItem? existingBase);
-					bool foundComp = duplicateDict.TryGetValue(compItem.Path, out DuplicateItem? existingComp);
-
-					if (foundBase && foundComp) {
-						//this happens with 4+ identical items:
-						//first, 2+ duplicate groups are found independently, they are merged in this branch
-						if (existingBase!.GroupId != existingComp!.GroupId) {
-							// Before merging two groups, verify that the representative
-							// of each group is similar to the other group's representative.
-							// This prevents daisy-chain merging where a single bridging
-							// pair pulls two unrelated groups together.
-							if (!IsDuplicateForGrouping(groupRepresentatives[existingBase.GroupId], groupRepresentatives[existingComp.GroupId])) {
-								mergesBlocked++;
-								return; // Representatives aren't similar — don't merge.
-							}
-							Guid groupID = existingComp!.GroupId;
-							List<DuplicateItem> baseMembers = groupMembers[existingBase.GroupId];
-							foreach (DuplicateItem dup in groupMembers[groupID]) {
-								dup.GroupId = existingBase.GroupId;
-								baseMembers.Add(dup);
-							}
-							groupMembers.Remove(groupID);
-							// Keep one representative, that of the absorbing group unless the other is more complete.
-							groupRepresentatives[existingBase.GroupId] = MoreComplete(groupRepresentatives[existingBase.GroupId], groupRepresentatives[groupID]);
-							groupRepresentatives.Remove(groupID);
-						}
-					}
-					else if (foundBase) {
-						// New item joining an existing group — verify it matches the representative.
-						FileEntry rep = groupRepresentatives[existingBase!.GroupId];
-						if (!IsDuplicateForGrouping(rep, compItem)) {
-							mergesBlocked++;
-							return;
-						}
-						var newItem = new DuplicateItem(compItem, difference, existingBase.GroupId, flags);
-						if (duplicateDict.TryAdd(compItem.Path, newItem))
-							groupMembers[existingBase.GroupId].Add(newItem);
-						groupRepresentatives[existingBase.GroupId] = MoreComplete(rep, compItem);
-					}
-					else if (foundComp) {
-						// New item joining an existing group — verify it matches the representative.
-						FileEntry rep = groupRepresentatives[existingComp!.GroupId];
-						if (!IsDuplicateForGrouping(rep, entry)) {
-							mergesBlocked++;
-							return;
-						}
-						var newItem = new DuplicateItem(entry, difference, existingComp.GroupId, flags);
-						if (duplicateDict.TryAdd(entry.Path, newItem))
-							groupMembers[existingComp.GroupId].Add(newItem);
-						groupRepresentatives[existingComp.GroupId] = MoreComplete(rep, entry);
-					}
-					else {
-						var groupId = Guid.NewGuid();
-						var compDup = new DuplicateItem(compItem, difference, groupId, flags);
-						var entryDup = new DuplicateItem(entry, difference, groupId, DuplicateFlags.None);
-						duplicateDict.TryAdd(compItem.Path, compDup);
-						duplicateDict.TryAdd(entry.Path, entryDup);
-						groupMembers[groupId] = new List<DuplicateItem> { compDup, entryDup };
-						groupRepresentatives[groupId] = MoreComplete(entry, compItem);
-					}
-				}
-			}
-
-			bool TryCheckDuplicate(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong?[]? flippedPHashes, out float difference, out DuplicateFlags flags) {
-				flags = DuplicateFlags.None;
-				difference = 0;
-				bool isDuplicate = CheckIfDuplicate(entry, null, null, compItem, out difference, out bool aiMatched, out DuplicateFlags algorithms);
-				if (isDuplicate)
-					flags |= algorithms;
-				if (aiMatched)
-					flags |= DuplicateFlags.AiMatched;
-				if (Settings.CompareHorizontallyFlipped &&
-					CheckIfDuplicate(entry, flippedGrayBytes, flippedPHashes, compItem, out float flippedDifference, out _, out DuplicateFlags flippedAlgorithms)) {
-					if (!isDuplicate || flippedDifference < difference) {
-						// The flipped pass is classic-only, so a better flipped match
-						// supersedes an AI-only verdict (and its flag) with a classic one —
-						// and carries its own orientation's algorithm flags (#842).
-						flags = DuplicateFlags.Flipped | flippedAlgorithms;
-						isDuplicate = true;
-						difference = flippedDifference;
-					}
-				}
-				return isDuplicate;
-			}
+			var matches = new FileMatches(ScanList.Count);
+			var matchesAcrossFullSecond = new FileMatches(ScanList.Count);
 
 			double GetDurationToleranceSeconds(double durationSeconds) =>
 				Settings.GetDurationToleranceSeconds(durationSeconds);
@@ -2342,8 +2243,11 @@ namespace VDF.Core {
 			// Per-pair hot path. Roslyn emits this local function as a ~300-IL-byte method, above
 			// the JIT's inline budget, so without the hint every compare loop pays a call with
 			// spilled arguments per candidate pair (measurable in pHash-only mode).
+			// Every file meets all others; the one with the lower number compares the pair, the other one skips it.
 			[MethodImpl(MethodImplOptions.AggressiveInlining)]
 			void ComparePair(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong?[]? flippedPHashes, double entryDurationSeconds, double entryToleranceSeconds) {
+				if (compItem.compareIndex <= entry.compareIndex)
+					return;
 				if (!entry.IsImage) {
 					if (entry.SamplingMode != compItem.SamplingMode)
 						return;
@@ -2373,11 +2277,11 @@ namespace VDF.Core {
 				}
 
 				if (isDuplicate)
-					MergeDuplicate(entry, compItem, difference, flags);
+					matches.Add(entry.compareIndex, compItem.compareIndex, difference, flags);
 			}
 
 			// Compare one entry against candidate buckets (bucketed path).
-			void CompareEntry(FileEntry entry, int entryIndex, IEnumerable<int> candidateBucketKeys) {
+			void CompareEntry(FileEntry entry, IEnumerable<int> candidateBucketKeys) {
 				if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
 					return; // canceled while paused — the parallel loop's token ends the iteration
 
@@ -2395,13 +2299,8 @@ namespace VDF.Core {
 				foreach (int bucketKey in candidateBucketKeys) {
 					if (!videoBuckets.TryGetValue(bucketKey, out var bucketEntries))
 						continue;
-					foreach (var compItem in bucketEntries) {
-						int compIndex = compItem.compareIndex;
-						if (compIndex <= entryIndex)
-							continue;
-
+					foreach (var compItem in bucketEntries)
 						ComparePair(entry, compItem, flippedGrayBytes, flippedPHashes, entryDurationSeconds, entryToleranceSeconds);
-					}
 				}
 				IncrementProgress(entry.Path);
 			}
@@ -2413,12 +2312,9 @@ namespace VDF.Core {
 					byte[]?[]? flippedGrayBytes = null;
 					if (Settings.CompareHorizontallyFlipped)
 						flippedGrayBytes = CreateFlippedGrayBytes(entry);
-					for (int n = i + 1; n < imageEntries.Count; n++) {
-						var compItem = imageEntries[n];
-
+					foreach (var compItem in imageEntries)
 						// Images never take the pHash branch, so no flipped pHash is needed.
 						ComparePair(entry, compItem, flippedGrayBytes, null, 0d, 0d);
-					}
 					IncrementProgress(entry.Path);
 				};
 
@@ -2452,11 +2348,8 @@ namespace VDF.Core {
 							flippedPHashes = ComputePHashesFromGray(flippedGrayBytes);
 					}
 
-					for (int n = i + 1; n < videoEntries.Count; n++) {
-						var compItem = videoEntries[n];
-
+					foreach (var compItem in videoEntries)
 						ComparePair(entry, compItem, flippedGrayBytes, flippedPHashes, entryDurationSeconds, entryToleranceSeconds);
-					}
 
 					IncrementProgress(entry.Path);
 				};
@@ -2475,6 +2368,7 @@ namespace VDF.Core {
 				catch (OperationCanceledException) { }
 			}
 
+			Duplicates = new HashSet<DuplicateItem>();
 			try {
 				CompareImages();
 
@@ -2489,40 +2383,35 @@ namespace VDF.Core {
 
 					Parallel.ForEach(smallBuckets, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = matchingParallelism }, bucket => {
 						foreach (var entry in bucket.Value) {
-							int entryIndex = entry.compareIndex;
 							double durationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
 							double maxDiffSeconds = GetDurationToleranceSeconds(durationSeconds);
 							double minDuration = Math.Max(0d, durationSeconds - maxDiffSeconds);
 							double maxDuration = durationSeconds + maxDiffSeconds;
 							int minKey = (int)Math.Floor(minDuration / bucketSizeSeconds);
 							int maxKey = (int)Math.Floor(maxDuration / bucketSizeSeconds);
-							CompareEntry(entry, entryIndex, Enumerable.Range(minKey, maxKey - minKey + 1));
+							CompareEntry(entry, Enumerable.Range(minKey, maxKey - minKey + 1));
 						}
 					});
 
 					foreach (var bucket in largeBuckets) {
 						Parallel.For(0, bucket.Value.Count, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = matchingParallelism }, i => {
 							var entry = bucket.Value[i];
-							int entryIndex = entry.compareIndex;
 							double durationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
 							double maxDiffSeconds = GetDurationToleranceSeconds(durationSeconds);
 							double minDuration = Math.Max(0d, durationSeconds - maxDiffSeconds);
 							double maxDuration = durationSeconds + maxDiffSeconds;
 							int minKey = (int)Math.Floor(minDuration / bucketSizeSeconds);
 							int maxKey = (int)Math.Floor(maxDuration / bucketSizeSeconds);
-							CompareEntry(entry, entryIndex, Enumerable.Range(minKey, maxKey - minKey + 1));
+							CompareEntry(entry, Enumerable.Range(minKey, maxKey - minKey + 1));
 						});
 					}
 				}
+				FindMatchesAcrossFullSecond(videoEntries, matchesAcrossFullSecond);
+				GroupMatches(filesByPath, matches, matchesAcrossFullSecond);
 			}
-			catch (OperationCanceledException) { }
-			if (mergesBlocked > 0)
-				Logger.Instance.Info($"Group merge validation: blocked {mergesBlocked} merge(s) where group representatives were not similar");
+			catch (OperationCanceledException) { } // the caller sees the canceled token and aborts
 			if (missingPHashFiles.Count > 0)
 				Logger.Instance.Warn($"pHash comparison: {missingPHashFiles.Count} file(s) had missing pHash data and were skipped in pHash comparisons. Delete the database (or rescan with 'Always retry failed sampling') to recompute.");
-			Duplicates = new HashSet<DuplicateItem>(duplicateDict.Values);
-			SplitDaisyChainGroups();
-			AddPairsAcrossFullSecond(videoEntries);
 			groupingFlips.Clear();
 
 			// #842 combined mode: report what each algorithm contributed. The counts are
@@ -3189,115 +3078,6 @@ namespace VDF.Core {
 			}
 
 			return totalBits;
-		}
-
-		/// <summary>
-		/// Ceiling for one group's pairwise similarity matrix in <see cref="SplitDaisyChainGroups"/>;
-		/// groups whose matrix would exceed it are kept as found. Tests lower it to
-		/// exercise the skip path without building a six-figure group.
-		/// </summary>
-		internal long daisyChainMatrixBudgetBytes = DaisyChainSplitter.DefaultMatrixBudgetBytes;
-
-		/// <summary>
-		/// Post-processes duplicate groups to break apart "daisy chains" where transitive
-		/// merging created groups containing items that aren't actually similar to each other.
-		/// For each group with 3+ members, builds a pairwise similarity graph, then
-		/// iteratively prunes members that are similar to fewer than half the group.
-		/// Pruned items are re-clustered into their own groups if they still have matches.
-		/// The graph work lives in <see cref="DaisyChainSplitter"/>: a bit-packed triangle
-		/// filled in parallel, so a group of tens of thousands of members (a loose threshold
-		/// on a homogeneous image library, #901) is validated in seconds instead of
-		/// aborting the scan on a <c>bool[n, n]</c> that could not be allocated at all.
-		/// </summary>
-		internal void SplitDaisyChainGroups() {
-			// Build a fast lookup from path -> FileEntry for re-comparing pairs.
-			var dbLookup = new Dictionary<string, FileEntry>(
-				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-			foreach (FileEntry fe in DatabaseUtils.Database)
-				dbLookup[fe.Path] = fe;
-
-			// Group duplicates by GroupId; only process groups with 3+ members.
-			var groups = Duplicates
-				.GroupBy(d => d.GroupId)
-				.Select(g => g.ToList())
-				.Where(g => g.Count >= 3)
-				.ToList();
-
-			if (groups.Count == 0) return;
-
-			// Progress: one step per filled matrix row. A single huge group would
-			// otherwise sit at "100% comparing duplicates" for minutes with no sign of
-			// life, which is how #901 looked to its reporter right before the abort.
-			int rowTotal = 0;
-			foreach (var g in groups)
-				rowTotal += g.Count - 1;
-			InitProgress(rowTotal, T("Scan.Stage.ValidatingGroups"));
-
-			int groupsSplit = 0;
-			int itemsRemoved = 0;
-			int groupsSkipped = 0;
-			int parallelism = MatchingParallelDegree;
-			CancellationToken cancellationToken = cancelationTokenSource.Token;
-
-			try {
-				foreach (var members in groups) {
-					int n = members.Count;
-
-					// Resolve FileEntry for each member; skip group if any entry is missing
-					// or lacks a compare snapshot (defensive — all visual duplicates stem
-					// from the snapshot-validated scan list).
-					var entries = new FileEntry[n];
-					bool allFound = true;
-					for (int i = 0; i < n; i++) {
-						if (!dbLookup.TryGetValue(members[i].Path, out var fe) || fe.compareGray == null) {
-							allFound = false;
-							break;
-						}
-						entries[i] = fe;
-					}
-					if (!allFound) continue;
-
-					string progressPath = members[0].Path;
-					if (n >= 1000)
-						Logger.Instance.Info($"Daisy-chain validation: checking a group of {n:N0} items ({(long)n * (n - 1) / 2:N0} pairs, {PairBitMatrix.EstimateBytes(n) / (1024 * 1024):N0} MB pair matrix)");
-
-					var result = DaisyChainSplitter.Split(
-						n,
-						(i, j) => IsDuplicateForGrouping(entries[i], entries[j]),
-						parallelism,
-						daisyChainMatrixBudgetBytes,
-						cancellationToken,
-						onRowDone: () => IncrementProgress(progressPath));
-
-					if (result.Skipped) {
-						groupsSkipped++;
-						Logger.Instance.Warn($"Daisy-chain validation: a group of {n:N0} items was kept as found because its pair matrix ({result.MatrixBytes / (1024 * 1024):N0} MB) exceeds the {daisyChainMatrixBudgetBytes / (1024 * 1024):N0} MB budget. A group this large usually means the similarity threshold ({Settings.Percent}%) admits most of the library; raise it and compare again.");
-						for (int i = 0; i < n - 1; i++)
-							IncrementProgress(progressPath);
-						continue;
-					}
-					if (!result.Changed) continue;
-
-					groupsSplit++;
-					foreach (int[] group in result.Groups) {
-						var groupId = Guid.NewGuid();
-						foreach (int idx in group)
-							members[idx].GroupId = groupId;
-					}
-					foreach (int idx in result.Removed) {
-						Duplicates.Remove(members[idx]);
-						itemsRemoved++;
-					}
-				}
-			}
-			catch (OperationCanceledException) {
-				// Stop pressed mid-validation: StartCompare sees the cancelled token and
-				// aborts, so the partially validated groups never reach the user.
-				return;
-			}
-
-			if (groupsSplit > 0 || groupsSkipped > 0)
-				Logger.Instance.Info($"Daisy-chain validation: split {groupsSplit} group(s), removed {itemsRemoved} singleton item(s){(groupsSkipped > 0 ? $", skipped {groupsSkipped} oversized group(s)" : string.Empty)}");
 		}
 
 		void LogGroupStatistics() {

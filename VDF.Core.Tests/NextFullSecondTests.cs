@@ -239,8 +239,23 @@ public sealed partial class NextFullSecondTests : IDisposable {
 		Assert.Equal(["a b c d"], Groups(engine));
 	}
 
+	/// <summary>The regular samples of copies are of different moments, but can match as well.</summary>
 	[Fact]
-	public void NewFile_ShowsItsBestMatchInTheGroup() {
+	public void Similarity_IsTheOneAtTheSameMoments_WhenThatIsBetter() {
+		byte[] almostTheSame = Picture(2);
+		Array.Clear(almostTheSame, 0, 40);
+		AddVideo("shorter.mp4", 10.98, almostTheSame, atNextSecond: Picture(2));
+		AddVideo("longer.mp4", 11.02, Picture(2));
+		var engine = NewEngine();
+
+		engine.ScanForDuplicates();
+
+		Assert.Equal([100f, 100f], engine.Duplicates.Select(d => d.Similarity));
+	}
+
+	/// <summary>All of them match "a", the main file, but only "c" is the same. For "d" that is known from its extra sample.</summary>
+	[Fact]
+	public void Similarity_IsTheOneToTheMainFile() {
 		byte[] almostTheSame = Picture(2);
 		Array.Clear(almostTheSame, 0, 40);
 		AddVideo("a.mp4", 11.02, almostTheSame);
@@ -252,11 +267,15 @@ public sealed partial class NextFullSecondTests : IDisposable {
 		engine.ScanForDuplicates();
 
 		Assert.Equal(["a b c d"], Groups(engine));
-		Assert.Equal(100f, engine.Duplicates.Single(d => d.Path.EndsWith("d.mp4")).Similarity);
+		float[] similarities = engine.Duplicates.Select(d => d.Similarity).ToArray();
+		Assert.Equal((100f, 100f), (similarities[0], similarities[2]));
+		Assert.InRange(similarities[1], 95f, 99.9f);
+		Assert.Equal(similarities[1], similarities[3]);
 	}
 
+	/// <summary>It matches just one of them, but without the group it would be missing from the results.</summary>
 	[Fact]
-	public void SingleVideo_StaysOut_WhenMostOfTheGroupDiffersAtTheSameMoments() {
+	public void SingleVideo_JoinsTheGroupOfItsMatch_WhenTheOthersDifferAtTheSameMoments() {
 		AddVideo("a.mp4", 10.98, Picture(1), atNextSecond: Picture(2));
 		AddVideo("b.mp4", 10.97, Picture(1), atNextSecond: Picture(3));
 		AddVideo("c.mp4", 10.96, Picture(1), atNextSecond: Picture(4));
@@ -265,7 +284,7 @@ public sealed partial class NextFullSecondTests : IDisposable {
 
 		engine.ScanForDuplicates();
 
-		Assert.Equal(["a b c"], Groups(engine));
+		Assert.Equal(["a b c d"], Groups(engine));
 	}
 
 	[Fact]

@@ -14,10 +14,8 @@
 // */
 //
 // With "compare horizontally flipped" on, an original and two mirrored copies are one group.
-// The pair search found every pair, but the checks that decide group membership (does a new
-// member match the group's representative, and the daisy-chain validation afterwards)
-// compared in the normal orientation only, so the original and its mirrored copies could not
-// stay together.
+// The pair search found every pair, but the checks that decide group membership compared in the
+// normal orientation only, so the original and its mirrored copies could not stay together.
 
 using VDF.Core.Utils;
 
@@ -110,7 +108,7 @@ public sealed class FlippedGroupingTests : IDisposable {
 		Assert.Single(engine.Duplicates.Select(d => d.GroupId).Distinct());
 	}
 
-	/// <summary>The validation still splits real daisy chains: unrelated frames do not join.</summary>
+	/// <summary>Unrelated frames do not join.</summary>
 	[Fact]
 	public void UnrelatedVideo_StaysOut() {
 		AddVideo("original.mp4", Gradient());

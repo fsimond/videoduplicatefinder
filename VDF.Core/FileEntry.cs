@@ -126,7 +126,7 @@ namespace VDF.Core {
 		// cleared when the phase ends. compareGray holds the gray-byte arrays aligned
 		// with the scan's thumbnail position order (null where the video cannot be read),
 		// comparePHashes the pHash of every sampled position (same order, same gaps), and
-		// compareIndex the entry's position in the scan list. The per-pair hot path reads
+		// compareIndex the entry's position in the order of the paths. The per-pair hot path reads
 		// these instead of probing Dictionary<double,...> with computed keys and hashing
 		// the full path string for every candidate pair.
 		[MemoryPackIgnore]
