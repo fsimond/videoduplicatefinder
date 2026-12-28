@@ -375,6 +375,7 @@
 	"Message.CustomDatabaseFolderMissing": "The custom database folder does not exist!",
 	"Message.DatabaseCleaned": "Database cleaned!",
 	"Message.DatabaseCleanedOffline": "{0} file(s) were kept in the database because their drive is not connected.",
+	"Message.DatabaseRepaired": "The database of scanned files was damaged and has been repaired. If this happens again, the drive it is on may be failing.",
 	"Message.DeleteFromDiskPrompt": "What should happen with the checked files?\n\nYes — delete files from disk (send to recycle bin)\nNo — remove from list only (keep files on disk)\nCancel — do nothing",
 	"Message.DiscardResultsPrompt": "Do you want to discard the results and start a new scan?",
 	"Message.Done": "Done!",

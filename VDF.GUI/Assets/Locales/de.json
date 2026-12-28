@@ -370,6 +370,7 @@
 	"Message.CustomDatabaseFolderMissing": "Der benutzerdefinierte Datenbankordner existiert nicht!",
 	"Message.DatabaseCleaned": "Datenbank bereinigt!",
 	"Message.DatabaseCleanedOffline": "{0} Datei(en) bleiben in der Datenbank, weil ihr Laufwerk nicht verbunden ist.",
+	"Message.DatabaseRepaired": "Die Datenbank der gescannten Dateien war beschädigt und wurde repariert. Falls das noch einmal vorkommt, ist möglicherweise das Laufwerk defekt, auf dem sie liegt.",
 	"Message.DeleteFromDiskPrompt": "Was soll mit den markierten Dateien geschehen?\n\nJa — Dateien von der Festplatte löschen (in den Papierkorb verschieben)\nNein — nur aus der Liste entfernen (Dateien behalten)\nAbbrechen — nichts tun",
 	"Message.DiscardResultsPrompt": "Möchten Sie die Ergebnisse verwerfen und einen neuen Scan starten?",
 	"Message.Done": "Fertig!",

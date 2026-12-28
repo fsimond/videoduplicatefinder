@@ -107,6 +107,64 @@ public sealed class DatabaseMaintenanceTests : IDisposable {
 		Assert.Equal(3, (await Stored(inMemory)).Length);
 	});
 
+	/// <summary>Another program has the configured database open while the body runs.</summary>
+	async Task WhileLocked(Func<Task> body) {
+		var timeout = DatabaseUtils.LockedFileTimeout;
+		DatabaseUtils.LockedFileTimeout = TimeSpan.Zero;
+		try {
+			using (new FileStream(Path.Combine(configured, "ScannedFiles.db"), FileMode.Open, FileAccess.Read, FileShare.None))
+				await body();
+		}
+		finally {
+			DatabaseUtils.LockedFileTimeout = timeout;
+		}
+	}
+
+	// The second try found the entries "loaded" and went on with none: an empty database replaced the locked one.
+	[Fact]
+	public Task Clean_WithALockedDatabase_ChangesNothing_AndNamesTheReasonEachTime() => Run(async vm => {
+		await WhileLocked(async () => {
+			for (int i = 0; i < 2; i++) {
+				string box = Assert.Single(await MessageBoxes.Answer(vm.CleanDatabaseCommand.Execute().ToTask(), Ok));
+				Assert.Contains("Failed to load database of scanned files", box);
+				Assert.Contains("nothing was changed", box);
+			}
+		});
+
+		Assert.Equal(3, (await Stored(configured)).Length);
+		Assert.Equal(3, (await Stored(inMemory)).Length);
+	});
+
+	[Fact]
+	public Task ADamagedDatabase_IsRepaired_AndTheUserIsTold() => Run(async vm => {
+		string file = Path.Combine(configured, "ScannedFiles.db");
+		byte[] content = File.ReadAllBytes(file);
+		content[^10] ^= 1; // in the last entry
+		File.WriteAllBytes(file, content);
+
+		string[] boxes = await MessageBoxes.Answer(vm.CleanDatabaseCommand.Execute().ToTask(), Ok, Ok);
+
+		Assert.Contains("was damaged and has been repaired", boxes[0]);
+		Assert.Contains("2 entries were recovered", boxes[0]);
+		Assert.Contains("Database cleaned!", boxes[1]);
+	});
+
+	// It just ended, without a word.
+	[Fact]
+	public Task AScanThatFails_SaysWhy() => Run(async vm => {
+		await WhileLocked(async () => {
+			DatabaseUtils.Database.Clear();
+			vm.Scanner.Settings.CustomDatabaseFolder = configured;
+			var ended = new TaskCompletionSource();
+			vm.Scanner.ScanAborted += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(() => ended.TrySetResult(), Avalonia.Threading.DispatcherPriority.Background);
+
+			vm.Scanner.StartCompare(); // needs no FFmpeg
+
+			Assert.Contains("nothing was changed", Assert.Single(await MessageBoxes.Answer(ended.Task, Ok)));
+		});
+		vm.Scanner.Settings.CustomDatabaseFolder = string.Empty;
+	});
+
 	[Fact]
 	public Task WithoutTheConfiguredFolder_NothingIsTouched() => Run(async vm => {
 		SettingsFile.Instance.CustomDatabaseFolder = Path.Combine(dir, "unplugged");

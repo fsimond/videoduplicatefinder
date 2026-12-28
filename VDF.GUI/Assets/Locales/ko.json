@@ -375,6 +375,7 @@
 	"Message.CustomDatabaseFolderMissing": "사용자 지정 데이터베이스 폴더가 존재하지 않습니다!",
 	"Message.DatabaseCleaned": "데이터베이스가 정리되었습니다!",
 	"Message.DatabaseCleanedOffline": "드라이브가 연결되어 있지 않아 파일 {0}개를 데이터베이스에 남겨 두었습니다.",
+	"Message.DatabaseRepaired": "스캔된 파일 데이터베이스가 손상되어 복구했습니다. 다시 발생하면 데이터베이스가 있는 드라이브에 문제가 있을 수 있습니다.",
 	"Message.DeleteFromDiskPrompt": "체크된 파일을 어떻게 할까요?\n\n예 — 디스크에서 삭제 (휴지통으로 보냄)\n아니오 — 목록에서만 제거 (파일은 디스크에 유지)\n취소 — 아무것도 하지 않음",
 	"Message.DiscardResultsPrompt": "결과를 버리고 새 스캔을 시작할까요?",
 	"Message.Done": "완료!",

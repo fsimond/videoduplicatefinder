@@ -370,6 +370,7 @@
 	"Message.CustomDatabaseFolderMissing": "自定义数据库文件夹不存在！",
 	"Message.DatabaseCleaned": "数据库已清理！",
 	"Message.DatabaseCleanedOffline": "有 {0} 个文件因其驱动器未连接而保留在数据库中。",
+	"Message.DatabaseRepaired": "已扫描文件的数据库已损坏，现已修复。如果再次出现这种情况，数据库所在的驱动器可能有故障。",
 	"Message.DeleteFromDiskPrompt": "如何处理已勾选的文件？\n\n是 — 从磁盘删除文件（移至回收站）\n否 — 仅从列表中移除（保留磁盘上的文件）\n取消 — 不执行任何操作",
 	"Message.DiscardResultsPrompt": "是否丢弃结果并开始新的扫描？",
 	"Message.Done": "完成！",

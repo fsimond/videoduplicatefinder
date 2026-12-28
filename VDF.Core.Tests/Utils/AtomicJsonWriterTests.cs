@@ -88,4 +88,114 @@ public class AtomicJsonWriterTests : IDisposable {
 		Assert.Contains("original", await File.ReadAllTextAsync(path));
 		Assert.False(File.Exists(path + ".tmp"));
 	}
+
+	const string Old = "{\"Name\":\"old\",\"Count\":1}", New = "{\"Name\":\"new\",\"Count\":2}";
+
+	string OldFile() {
+		string path = Path.Combine(_dir, "data.json");
+		File.WriteAllText(path, Old);
+		return path;
+	}
+
+	static void WriteNew(string path) => AtomicJsonWriter.Write(path, new AtomicWriterPayload("new", 2), AtomicWriterTestJsonContext.Default.AtomicWriterPayload);
+
+	// Written into the file itself, it was empty for a moment, and a crash left it like that.
+	[Fact]
+	public void Write_ReplacesTheFile_InsteadOfWritingIntoIt() {
+		string path = OldFile(), before = Path.Combine(_dir, "before.json");
+		HardLinkUtils.CreateHardLink(before, path); // a second name for the old file
+
+		WriteNew(path);
+
+		Assert.Equal(New, File.ReadAllText(path));
+		Assert.Equal(Old, File.ReadAllText(before));
+		Assert.Equal(2, Directory.GetFiles(_dir).Length);
+	}
+
+	[Fact]
+	public void Write_CreatesTheFile() {
+		string path = Path.Combine(_dir, "data.json");
+		WriteNew(path);
+		Assert.Equal(New, File.ReadAllText(path));
+	}
+
+	// Some editors and backup programs do not let others replace a file that they have open.
+	[Theory]
+	[InlineData("{}")]
+	[InlineData("{\"Name\":\"A longer text than the new one\",\"Count\":1}")]
+	public void Write_WhenTheFileCannotBeReplaced_WritesIntoIt(string old) {
+		if (!OperatingSystem.IsWindows()) return; // elsewhere an open file can be replaced
+		string path = OldFile();
+		File.WriteAllText(path, old);
+		using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+			WriteNew(path);
+
+		Assert.Equal(New, File.ReadAllText(path));
+		Assert.Equal([path], Directory.GetFiles(_dir));
+	}
+
+	[Fact]
+	public void Write_OnAFullDisk_UsesTheSpaceOfTheOldFile() {
+		if (!OperatingSystem.IsLinux()) return; // /dev/full accepts no byte, like a full disk
+		string path = OldFile();
+		File.CreateSymbolicLink(path + ".tmp", "/dev/full");
+
+		WriteNew(path);
+
+		Assert.Equal(New, File.ReadAllText(path));
+		Assert.Equal([path], Directory.GetFiles(_dir));
+
+		File.Delete(path);
+		File.CreateSymbolicLink(path + ".tmp", "/dev/full");
+		Assert.True(AtomicFile.IsDiskFull(Assert.ThrowsAny<IOException>(() => WriteNew(path))));
+		Assert.Empty(Directory.GetFiles(_dir)); // no empty file that cannot be read
+	}
+
+	[Fact]
+	public void Write_ThatFails_LeavesTheOldFile() {
+		if (!OperatingSystem.IsWindows()) return; // elsewhere an open file can be replaced
+		string path = OldFile();
+		using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+			Assert.ThrowsAny<IOException>(() => WriteNew(path));
+
+		Assert.Equal(Old, File.ReadAllText(path));
+		Assert.Equal([path], Directory.GetFiles(_dir));
+	}
+
+	[Fact]
+	public void Write_KeepsALink() {
+		string target = OldFile(), link = Path.Combine(_dir, "link.json");
+		try { File.CreateSymbolicLink(link, target); }
+		catch (Exception) { return; } // needs a right that not every Windows account has
+
+		WriteNew(link);
+
+		Assert.Equal(target, new FileInfo(link).LinkTarget);
+		Assert.Equal(New, File.ReadAllText(target));
+		Assert.Equal(2, Directory.GetFiles(_dir).Length);
+	}
+
+	[Fact]
+	public void Write_KeepsWhoMayReadTheFile() {
+		if (OperatingSystem.IsWindows()) return; // POSIX
+		string path = OldFile();
+		File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+		WriteNew(path);
+
+		Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+	}
+
+	[Fact]
+	public void IsDiskFull_KnowsTheErrorOfWindows() {
+		if (!OperatingSystem.IsWindows()) return; // see DatabaseRecoveryTests for Linux
+		// Windows refuses to reserve more than is free, and writes nothing.
+		var tooMuch = new FileStreamOptions {
+			Mode = FileMode.CreateNew, Access = FileAccess.Write,
+			PreallocationSize = new DriveInfo(_dir).AvailableFreeSpace + (1L << 40)
+		};
+		Assert.True(AtomicFile.IsDiskFull(Assert.ThrowsAny<IOException>(() => new FileStream(Path.Combine(_dir, "big"), tooMuch))));
+		Assert.False(AtomicFile.IsDiskFull(new FileNotFoundException()));
+		Assert.False(AtomicFile.IsDiskFull(new UnauthorizedAccessException()));
+	}
 }

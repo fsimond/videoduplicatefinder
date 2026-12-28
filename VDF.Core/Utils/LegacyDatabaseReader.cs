@@ -40,6 +40,8 @@ namespace VDF.Core.Utils {
 				int field = (int)(tag >> 3);
 				int wire = (int)(tag & 7);
 				switch (field) {
+					case 0: // not a legal number, but how a file reads that lost its content
+						throw new InvalidDataException("The file is not a database.");
 					case 1 when wire == 0: // DatabaseWrapper.Version
 						wrapper.Version = (int)ReadVarint(data, ref pos);
 						break;

@@ -15,6 +15,7 @@
 //
 
 using VDF.Core;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 using VDF.Web.Services;
 
@@ -67,6 +68,39 @@ public sealed class ScanServiceTests : IDisposable {
 		Assert.DoesNotContain(a1, scan.Duplicates);
 		Assert.DoesNotContain(a2, scan.Duplicates);
 		Assert.Equal(new[] { b1, b2 }.ToHashSet(), scan.Duplicates.ToHashSet());
+	}
+
+	// The page only said that the scan was stopped, as if the user had done it.
+	[Fact]
+	public async Task ALockedDatabase_IsAnErrorThatNamesTheReason() {
+		string dir = Directory.CreateTempSubdirectory("vdf-web-locked-").FullName, file = Path.Combine(dir, "ScannedFiles.db");
+		var timeout = DatabaseUtils.LockedFileTimeout;
+		try {
+			File.WriteAllText(file, "in use");
+			DatabaseUtils.LockedFileTimeout = TimeSpan.Zero;
+			DatabaseUtils.Database.Clear();
+			scan.Settings.CustomDatabaseFolder = dir;
+			using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None)) {
+				var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+				scan.StateChanged += () => ended.TrySetResult();
+				scan.Engine.StartCompare(); // needs no FFmpeg
+				await ended.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+				Assert.Equal(ScanState.Error, scan.State);
+				Assert.Contains(file, scan.ErrorMessage);
+
+				Exception error = await Assert.ThrowsAsync<InvalidDataException>(scan.CleanDatabaseAsync);
+				Assert.Contains(file, error.Message);
+			}
+			Assert.Equal("in use", File.ReadAllText(file));
+		}
+		finally {
+			DatabaseUtils.LockedFileTimeout = timeout;
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(dir, true);
+		}
 	}
 
 	[Fact]

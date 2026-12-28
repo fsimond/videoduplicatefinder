@@ -15,6 +15,7 @@
 //
 
 using System.Text.Json;
+using VDF.Core.Utils;
 using VDF.GUI.Data;
 
 namespace VDF.GUI.Tests;
@@ -55,6 +56,19 @@ public class SettingsLoadRecoveryTests : IDisposable {
 		Assert.NotNull(SettingsFile.StartupLoadError);
 		Assert.True(File.Exists(path + ".corrupt"));
 		Assert.NotNull(SettingsFile.Instance); // app continues on defaults
+	}
+
+	// The torn write itself: the file was emptied first and then filled again.
+	[Fact]
+	public void SaveSettings_ReplacesTheFile_InsteadOfWritingIntoIt() {
+		string path = WriteSettingsFile("Settings.json", "{ }"), before = Path.Combine(dir, "before.json");
+		HardLinkUtils.CreateHardLink(before, path); // a second name for the old file
+
+		SettingsFile.SaveSettings(path);
+
+		Assert.Contains("LanguageCode", File.ReadAllText(path));
+		Assert.Equal("{ }", File.ReadAllText(before));
+		Assert.Equal(2, Directory.GetFiles(dir).Length);
 	}
 
 	[Fact]

@@ -370,6 +370,7 @@
 	"Message.CustomDatabaseFolderMissing": "Le dossier de base de données personnalisé n'existe pas !",
 	"Message.DatabaseCleaned": "Base de données nettoyée !",
 	"Message.DatabaseCleanedOffline": "{0} fichier(s) ont été conservés dans la base de données, car leur disque n'est pas connecté.",
+	"Message.DatabaseRepaired": "La base de données des fichiers analysés était endommagée et a été réparée. Si cela se reproduit, le disque sur lequel elle se trouve est peut-être défaillant.",
 	"Message.DeleteFromDiskPrompt": "Que faire des fichiers cochés ?\n\nOui — supprimer les fichiers du disque (envoyer à la corbeille)\nNon — retirer uniquement de la liste (conserver les fichiers sur le disque)\nAnnuler — ne rien faire",
 	"Message.DiscardResultsPrompt": "Voulez-vous jeter les résultats et lancer une nouvelle analyse ?",
 	"Message.Done": "Terminé !",
