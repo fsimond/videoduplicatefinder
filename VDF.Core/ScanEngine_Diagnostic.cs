@@ -411,7 +411,7 @@ namespace VDF.Core {
 				}
 			}
 
-			// Copies on both sides of a full second, same as AddPairsAcrossFullSecond
+			// Copies on both sides of a full second, same as FindMatchesAcrossFullSecond
 			if (acrossFullSecond) {
 				bool aligned = CheckAcrossFullSecond(a, b, out float alignedDifference, out DuplicateFlags alignedFlags);
 				sb.AppendLine($"The files end on both sides of a full second. With both sampled for {FormatSeconds(longerFile.mediaInfo!.Duration.TotalSeconds)}: {(aligned ? FormatSimilarity(1f - alignedDifference) : "below the minimum similarity too")}");

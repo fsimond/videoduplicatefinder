@@ -232,7 +232,8 @@ Available `--action` strategies:
 | `worst-resolution` | Highest resolution per group |
 | `100-percent-only` | Only acts on 100% identical groups |
 
-> **Note:** Automatic deletion is not recommended. Always review results with `--dry-run` first.
+> **Note:** Automatic deletion is not recommended. Always review results with `--dry-run` first. A group can
+> contain files that only match some of the others, so the file that is kept need not be a copy of all of them.
 
 Before VDF deletes a file, it checks that another file of the group is still there, and that it is not
 the same file under a second path (a junction, or a network path next to a drive letter). If there is

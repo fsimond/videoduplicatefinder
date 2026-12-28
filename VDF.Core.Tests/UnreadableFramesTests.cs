@@ -162,14 +162,47 @@ public sealed class UnreadableFramesTests : IDisposable {
 	}
 
 	/// <summary>
-	/// The same when two damaged files are matched first: the complete file that joins them represents the group from
-	/// then on. By the damaged one before it, the other video would still get in.
+	/// The same with a file that is damaged at other moments in the group. It has too little in common with the other
+	/// video to be compared, so the complete file has to keep that one out.
 	/// </summary>
 	[Fact]
-	public void CompleteFileThatJoinsLater_RepresentsTheGroup() {
+	public void DamagedFilesInTheGroup_DoNotLetOtherVideosIn() {
 		ScanInEveryOrder(NewEngine(frames: 6), [
 			("damaged.mp4", [1, 2, 3, 0, 0, 7]), ("good.mp4", [1, 2, 3, 4, 5, 6]), ("cut.mp4", [1, 2, 3, 4, 5, 0]), ("other.mp4", [1, 2, 3, 4, 5, 9])],
 			(groups, order) => Assert.True(groups.GetValueOrDefault("good.mp4") != groups.GetValueOrDefault("other.mp4"), order));
+	}
+
+	static void MakeBrighter(FileEntry entry, int by) {
+		foreach (double key in entry.grayBytes.Keys.ToList())
+			entry.grayBytes[key] = entry.grayBytes[key]?.Select(b => (byte)Math.Clamp(b + by, 0, 255)).ToArray();
+	}
+
+	/// <summary>The similarity shown is the one to the complete file, although the damaged ones are more like each other.</summary>
+	[Fact]
+	public void CompleteFile_IsTheMainFileOfItsGroup() {
+		var engine = NewEngine();
+		AddVideo("cut-1.mp4", 1, 2, 0);
+		AddVideo("cut-2.mp4", 1, 2, 0);
+		MakeBrighter(AddVideo("good.mp4", 1, 2, 3), 4);
+
+		engine.ScanForDuplicates();
+
+		Assert.Equal(3, engine.Duplicates.Count);
+		Assert.All(engine.Duplicates, d => Assert.InRange(d.Similarity, 98f, 99f));
+	}
+
+	/// <summary>It matches only the first of two damaged files. As they are less complete, that does not speak against it.</summary>
+	[Fact]
+	public void CompleteFile_JoinsTheGroupOfADamagedOne() {
+		var engine = NewEngine();
+		AddVideo("cut-1.mp4", 1, 2, 0);
+		MakeBrighter(AddVideo("cut-2.mp4", 1, 2, 0), 10);
+		MakeBrighter(AddVideo("good.mp4", 1, 2, 3), -10);
+
+		engine.ScanForDuplicates();
+
+		Assert.Equal(["cut-1.mp4", "cut-2.mp4", "good.mp4"], engine.Duplicates.Select(d => Path.GetFileName(d.Path)));
+		Assert.Single(engine.Duplicates.Select(d => d.GroupId).Distinct());
 	}
 
 	/// <param name="check">Gets the group of each file in the results, and the order of the files to name it in a failure.</param>
